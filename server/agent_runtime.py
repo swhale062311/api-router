@@ -80,6 +80,13 @@ MAX_IMAGE_BYTES = 2_000_000
 MAX_SESSION_MESSAGES = 400
 MAX_INPUT_CHARS_1M = 3_000_000
 MAX_OUTPUT_TOKENS_CEILING = 131_072
+COMPACTION_THRESHOLD_RATIO = 0.85
+COMPACTION_RETAIN_RATIO = 0.25
+SPILL_CMD_INLINE_CHARS = 10_000
+SPILL_WEB_INLINE_CHARS = 12_000
+SPILL_BROWSER_INLINE_CHARS = 12_000
+SPILL_READ_INLINE_CHARS = 80_000
+SPILL_DIR_NAME = ".agent_spill"
 OUTPUT_TIMEOUT_LADDER = (65_536, 32_768, 16_384, 8_192, 4_096, 2_048)
 TIMEOUT_RETRY_SECONDS = (160, 120, 100, 90)
 MAX_STEP_WALL_SECONDS = 480
@@ -395,22 +402,65 @@ def _estimate_messages_chars(messages: list[dict[str, Any]]) -> int:
     return total
 
 
+def _spill_large_text(
+    workspace: Path,
+    text: str,
+    *,
+    prefix: str,
+    max_inline_chars: int,
+    keep_tail: bool = True,
+) -> tuple[str, str | None]:
+    """Keep huge tool outputs out of KV history by spilling full content to .agent_spill/.
+
+    Returns (inline_text, spill_rel_path_or_None).
+    """
+    if len(text) <= max_inline_chars:
+        return text, None
+    digest = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()[:10]
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", prefix).strip("_") or "output"
+    spill_dir = workspace / SPILL_DIR_NAME
+    rel_path: str | None = None
+    try:
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        spill_file = spill_dir / f"{safe_prefix}_{digest}.txt"
+        spill_file.write_text(text, encoding="utf-8")
+        rel_path = spill_file.relative_to(workspace).as_posix()
+    except OSError:
+        rel_path = None
+
+    total_lines = text.count("\n") + 1
+    note = (
+        f"\n... [spilled full output ({len(text)} chars, {total_lines} lines) to {rel_path}; "
+        "use read_file(start_line, end_line) or search_files on it if needed] ...\n"
+        if rel_path
+        else f"\n... [truncated {len(text) - max_inline_chars} chars to keep KV cache clean] ...\n"
+    )
+    budget = max(800, max_inline_chars - len(note))
+    if keep_tail:
+        head = max(300, int(budget * 0.25))
+        tail = max(300, budget - head)
+        return text[:head] + note + text[-tail:], rel_path
+    return text[:budget] + note, rel_path
+
+
 def _compact_messages_to_budget(
     messages: list[dict[str, Any]],
     max_chars: int,
     *,
-    low_water_ratio: float = 0.55,
+    low_water_ratio: float = COMPACTION_RETAIN_RATIO,
     preserve_reasoning_on_tool_calls: bool = True,
+    prune_in_place: bool = False,
 ) -> int:
-    """Compact with hysteresis to preserve KV prefix cache.
+    """Compact cleanly with hysteresis to preserve KV prefix cache.
 
-    Only triggers when estimated chars exceed max_chars, then compacts down to
-    max_chars * low_water_ratio so subsequent turns stay append-only (cache hits).
+    In-place pruning of old tool results is disabled by default (`prune_in_place=False`)
+    so history stays strictly append-only until the hard threshold is reached. When
+    triggered, drops oldest completed user turns down to `max_chars * low_water_ratio`.
     """
     if len(messages) <= 2 or _estimate_messages_chars(messages) <= max_chars:
         return 0
 
-    target_chars = max(8_000, int(max_chars * max(0.3, min(0.95, low_water_ratio))))
+    target_chars = max(8_000, int(max_chars * max(0.15, min(0.95, low_water_ratio))))
     actions = 0
     protected_from = len(messages)
     while protected_from > 1 and messages[protected_from - 1].get("role") == "tool":
@@ -424,24 +474,26 @@ def _compact_messages_to_budget(
         for idx in image_indices[:-1]:
             actions += _downgrade_images_to_text([messages[idx]])
 
-    # Pass 1: compact older tool results (keep reasoning_content on tool_calls intact to avoid HTTP 400).
-    for idx in range(1, protected_from):
-        m = messages[idx]
-        if m.get("role") == "tool":
-            content = str(m.get("content") or "")
-            if len(content) > 600 and not content.startswith("[compacted earlier tool output]"):
-                m["content"] = "[compacted earlier tool output] " + content[:420] + " ..."
+    # Pass 1 (opt-in only): in-place pruning of older tool results is disabled by default
+    # to avoid invalidating KV prefix cache on retained history.
+    if prune_in_place:
+        for idx in range(1, protected_from):
+            m = messages[idx]
+            if m.get("role") == "tool":
+                content = str(m.get("content") or "")
+                if len(content) > 600 and not content.startswith("[compacted earlier tool output]"):
+                    m["content"] = "[compacted earlier tool output] " + content[:420] + " ..."
+                    actions += 1
+            elif (
+                m.get("role") == "assistant"
+                and isinstance(m.get("reasoning_content"), str)
+                and len(m["reasoning_content"]) > 300
+                and not (preserve_reasoning_on_tool_calls and m.get("tool_calls"))
+            ):
+                m["reasoning_content"] = m["reasoning_content"][:250] + " ..."
                 actions += 1
-        elif (
-            m.get("role") == "assistant"
-            and isinstance(m.get("reasoning_content"), str)
-            and len(m["reasoning_content"]) > 300
-            and not (preserve_reasoning_on_tool_calls and m.get("tool_calls"))
-        ):
-            m["reasoning_content"] = m["reasoning_content"][:250] + " ..."
-            actions += 1
-        if _estimate_messages_chars(messages) <= target_chars:
-            return actions
+            if _estimate_messages_chars(messages) <= target_chars:
+                return actions
 
     # Pass 2: drop oldest completed turns strictly on a user-message boundary.
     sys_msg = messages[0]
@@ -1867,14 +1919,25 @@ def _tool_read_file(
     total_lines = len(all_lines)
     slice_lines = all_lines[start_line - 1 : end_line]
     numbered = [f"{idx}: {line}" for idx, line in enumerate(slice_lines, start=start_line)]
-    content = _truncate("\n".join(numbered), max_chars)
-    return {
+    joined = "\n".join(numbered)
+    inline_cap = min(max_chars, SPILL_READ_INLINE_CHARS)
+    content, spill_path = _spill_large_text(
+        workspace,
+        joined,
+        prefix=f"read_{target.stem}",
+        max_inline_chars=inline_cap,
+        keep_tail=False,
+    )
+    out: dict[str, Any] = {
         "path": target.relative_to(workspace).as_posix(),
         "total_lines": total_lines,
         "start_line": start_line,
         "end_line": min(end_line, total_lines),
         "content": content,
     }
+    if spill_path:
+        out["spill_path"] = spill_path
+    return out
 
 
 def _tool_read_image(workspace: Path, args: dict[str, Any]) -> tuple[dict[str, Any], tuple[str, str]]:
@@ -1978,12 +2041,33 @@ def _tool_run_command(
         timeout=timeout_s,
     )
     commands_run.append(command[:200])
-    return {
+    stdout_cap = min(max_output_chars, SPILL_CMD_INLINE_CHARS)
+    stderr_cap = min(max_output_chars, max(4_000, SPILL_CMD_INLINE_CHARS // 2))
+    stdout_txt, stdout_spill = _spill_large_text(
+        workspace,
+        proc.stdout or "",
+        prefix="cmd_stdout",
+        max_inline_chars=stdout_cap,
+        keep_tail=True,
+    )
+    stderr_txt, stderr_spill = _spill_large_text(
+        workspace,
+        proc.stderr or "",
+        prefix="cmd_stderr",
+        max_inline_chars=stderr_cap,
+        keep_tail=True,
+    )
+    out: dict[str, Any] = {
         "exit_code": proc.returncode,
         "cwd": str(cwd_path),
-        "stdout": _truncate(proc.stdout or "", max_output_chars),
-        "stderr": _truncate(proc.stderr or "", max_output_chars),
+        "stdout": stdout_txt,
+        "stderr": stderr_txt,
     }
+    if stdout_spill:
+        out["stdout_spill"] = stdout_spill
+    if stderr_spill:
+        out["stderr_spill"] = stderr_spill
+    return out
 
 
 def _tool_web_fetch(args: dict[str, Any], *, max_chars_cap: int = 12_000) -> dict[str, Any]:
@@ -2273,6 +2357,17 @@ def run_agent(
             u = res.get("url")
             if u and u not in urls_visited:
                 urls_visited.append(u)
+            if isinstance(res.get("text"), str) and len(res["text"]) > SPILL_WEB_INLINE_CHARS:
+                sp_txt, sp_path = _spill_large_text(
+                    workspace,
+                    res["text"],
+                    prefix="web_fetch",
+                    max_inline_chars=SPILL_WEB_INLINE_CHARS,
+                    keep_tail=False,
+                )
+                res["text"] = sp_txt
+                if sp_path:
+                    res["spill_path"] = sp_path
             return res
         if allow_browser and name == "browser_goto":
             res = browser.goto(targs.get("url", ""), targs.get("wait_until", "domcontentloaded"))
@@ -2289,7 +2384,19 @@ def run_agent(
         if allow_browser and name == "browser_snapshot":
             b_cap = int(io_profile["max_browser_chars"])
             req_chars = _clamp_int(targs.get("max_text_chars"), b_cap, 500, b_cap)
-            return browser.snapshot(req_chars)
+            snap = browser.snapshot(req_chars)
+            if isinstance(snap.get("text"), str) and len(snap["text"]) > SPILL_BROWSER_INLINE_CHARS:
+                sp_txt, sp_path = _spill_large_text(
+                    workspace,
+                    snap["text"],
+                    prefix="browser_snapshot",
+                    max_inline_chars=SPILL_BROWSER_INLINE_CHARS,
+                    keep_tail=False,
+                )
+                snap["text"] = sp_txt
+                if sp_path:
+                    snap["spill_path"] = sp_path
+            return snap
         if allow_browser and name == "browser_click":
             return browser.click(targs.get("index"), targs.get("selector"))
         if allow_browser and name == "browser_fill":
@@ -2322,15 +2429,23 @@ def run_agent(
 
     def _call_model() -> dict[str, Any]:
         nonlocal vision_disabled_fallback, compactions, active_max_output_tokens, thinking_param_disabled, cache_key_param_disabled, cache_ctrl_disabled
+        is_compact_prof = str(io_profile.get("name", "")).startswith("compact")
+        thresh_ratio = 0.95 if is_compact_prof else COMPACTION_THRESHOLD_RATIO
+        retain_ratio = 0.40 if is_compact_prof else COMPACTION_RETAIN_RATIO
+        compact_budget = max(8_000, int(io_profile["max_input_chars"] * thresh_ratio))
         c = _compact_messages_to_budget(
             messages,
-            int(io_profile["max_input_chars"]),
-            low_water_ratio=0.55,
+            compact_budget,
+            low_water_ratio=retain_ratio,
             preserve_reasoning_on_tool_calls=not thinking_is_disabled,
+            prune_in_place=False,
         )
         if c:
             compactions += c
-            _append_log(f"[compact] trimmed/compacted {c} item(s) to budget={io_profile['max_input_chars']} (low_water=55%)")
+            _append_log(
+                f"[compact] dropped/compacted {c} item(s) at threshold={compact_budget} "
+                f"(ratio={int(thresh_ratio * 100)}%, retain={int(retain_ratio * 100)}%)"
+            )
 
         def _build_wire(extra_hint: str | None = None) -> list[dict[str, Any]]:
             wire: list[dict[str, Any]] = []
@@ -2447,12 +2562,13 @@ def run_agent(
                         continue
                 if not overflow_retried and _is_context_overflow_error(exc):
                     overflow_retried = True
-                    tight_budget = max(8_000, int(io_profile["max_input_chars"] * 0.6))
+                    tight_budget = max(8_000, int(io_profile["max_input_chars"] * 0.55))
                     c2 = _compact_messages_to_budget(
                         messages,
                         tight_budget,
-                        low_water_ratio=0.55,
+                        low_water_ratio=COMPACTION_RETAIN_RATIO,
                         preserve_reasoning_on_tool_calls=not thinking_is_disabled,
+                        prune_in_place=False,
                     )
                     compactions += c2
                     _append_log(f"[overflow-retry] compacted {c2} item(s) to budget={tight_budget} after: {exc}")

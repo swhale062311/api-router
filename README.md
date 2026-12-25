@@ -24,7 +24,7 @@ Plugin **Antigravity** hợp nhất mọi API chuẩn OpenAI (OpenAI, DeepSeek, 
     - Tự tắt thinking mode mặc định cho dòng `deepseek*flash*` trong `router_chat`/`router_agent` (bật lại qua `thinking_enabled=true` hoặc `reasoning_effort`, mặc định bật cho `router_reasoner`), tự fallback nếu HTTP 400/422 từ chối.
     - Hỗ trợ `cache_control: {"type": "ephemeral"}` cho model Claude qua gateway tương thích OpenAI (có fallback tự động).
     - Giữ nguyên `tools` với `tool_choice="none"` khi auto-continue (`finish_reason == "length"`) để giữ warm prefix cache.
-    - Profile `dso-harness` cho `api.deepseek.com` (context trần 1M / `3_000_000` chars, `default_max_steps=50`, `max_output_tokens=65_536`, `MAX_SESSION_MESSAGES=400`, chạy liền mạch không compact sớm khi `auto_split_quests=false`), nén JSON tool output, compaction có hysteresis (55%), và telemetry đầy đủ (`cache_hit`, `cache_miss (%)`, `cache_write`, `reasoning_tokens`, `cost=$...`, `PEAK_2X`).
+    - Profile `dso-harness` cho `api.deepseek.com` (context trần 1M / `3_000_000` chars, `default_max_steps=50`, `max_output_tokens=65_536`, `MAX_SESSION_MESSAGES=400`, chạy liền mạch không compact sớm khi `auto_split_quests=false`), **spill policy** (`.agent_spill/` — chặn output terminal/web/snapshot/file khổng lồ làm phình history), **compaction không sửa ngược tool output cũ** (`prune_in_place=False`, ngưỡng `85%`, giữ lại `25%`), preset **Siêu Cache (≤ $1 / 100M)** 1-click trên UI, và telemetry đầy đủ (`cache_hit`, `cache_miss (%)`, `cache_write`, `reasoning_tokens`, `cost=$...`, `PEAK_2X`).
   - Hỗ trợ chế độ `compact_io` nếu bạn dùng provider giới hạn I/O thấp.
 
 ## Cài đặt cho người mới

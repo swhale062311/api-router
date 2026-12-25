@@ -527,6 +527,26 @@ async function refreshLog() {
   }
 }
 
+async function applySuperCachePreset() {
+  if (!currentState) return;
+  $('optMultiProvider').checked = false;
+  $('optSingleModel').checked = true;
+  $('optSmartRouting').checked = false;
+  $('optSession').checked = true;
+  $('optAutoSplit').checked = false;
+  syncSmartRoutingRow();
+  $('btnSuperCache').disabled = true;
+  try {
+    await saveConfig();
+    setStatus(
+      'Đã bật preset Siêu Cache: khóa cứng 1 provider + 1 model, giữ session ấm, tắt chia quest/compact sớm (DeepSeek rẻ nhất giờ off-peak ngoài 08–11h & 13–17h GMT+7 T2–T6).',
+      'ok'
+    );
+  } finally {
+    $('btnSuperCache').disabled = false;
+  }
+}
+
 function wireEvents() {
   document.querySelectorAll('#modeGrid .mode-card').forEach((card) => {
     card.addEventListener('click', () => {
@@ -542,6 +562,7 @@ function wireEvents() {
   $('optSingleModel').addEventListener('change', syncSmartRoutingRow);
   $('optSmartRouting').addEventListener('change', syncSmartRoutingRow);
   $('btnApply').addEventListener('click', saveConfig);
+  $('btnSuperCache').addEventListener('click', applySuperCachePreset);
   $('btnTest').addEventListener('click', () => refreshModels(currentState?.default_provider));
   $('btnRefreshModels').addEventListener('click', () => refreshModels(currentState?.default_provider));
   $('btnSaveProvider').addEventListener('click', saveProvider);

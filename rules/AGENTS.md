@@ -35,6 +35,13 @@ You can customize your own shortcut table below to quickly route prompts to any 
     - Pass narrow file hints/line ranges, prefer targeted `edit_file` patches over rewriting full files, and keep `max_steps` small (8–14).
     - **Preserve KV Prefix Cache within the same project/workspace:** REUSE the same `session_id` with `reset_session=false` across sequential micro-quests of the same task/project (and keep `read_only`, `allow_commands`, `allow_browser` stable) so upstream prompt cache stays warm. Only pass `reset_session=true` when switching to an **unrelated** project/task or when explicitly starting fresh.
   - `compact_io` is auto-enabled for providers configured with `compact_io=true`.
+- **Cache Preservation & Cost Guard:**
+  - Default `thinking=off` on `deepseek*flash*` models (only override via `thinking_enabled=true` / `reasoning_effort` or `router_reasoner` when truly needed).
+  - Do **NOT** switch models mid-session when context is warm (> ~30K tokens) — switching models invalidates 100% of KV prefix cache.
+  - Keep `read_only`, `allow_commands`, and `allow_browser` constant within a `session_id` so the `tools` schema prefix never changes.
+  - Keep a separate `session_id` per unrelated task/project; reuse the warm `session_id` within the same project.
+  - When a tool spills huge output to `.agent_spill/*.txt`, read narrow line ranges with `read_file` or `search_files` instead of dumping the full file into context.
+  - DeepSeek Official peak hours (`08:00–11:00` & `13:00–17:00 GMT+7`, Mon–Fri) cost **2×** off-peak rates.
 - **Hard Locks (enforced by BOTH rules and `api-router_router` server):**
   - **Provider Lock (`allow_multi_provider` from `router_status`):** When `allow_multi_provider=false`, NEVER pass a different `provider` to `router_chat`, `router_reasoner`, or `router_agent` — even if `default_provider` timed out or failed; stop and report the error.
   - **Single-Model Lock (`single_model_only` from `router_status`):** When `single_model_only=true`, NEVER pass a different `model`. Use strictly `active_model`.
