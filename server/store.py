@@ -9,6 +9,8 @@ import os
 import re
 import socket
 import ssl
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -510,6 +512,72 @@ class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_IPv4HTTPSConnection, req, context=self._context)
 
 
+_KA_LOCK = threading.Lock()
+_KA_IDLE_TTL_SECONDS = 50.0
+_KA_POOL: dict[tuple[str, int, bool, bool], tuple[http.client.HTTPConnection, float]] = {}
+
+
+def _close_conn_quiet(conn: http.client.HTTPConnection | None) -> None:
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except OSError:
+        pass
+
+
+def _get_ka_conn(
+    host: str,
+    port: int,
+    is_https: bool,
+    force_ipv4: bool,
+    timeout: int,
+    ctx: ssl.SSLContext,
+) -> http.client.HTTPConnection:
+    key = (host, port, is_https, force_ipv4)
+    now = time.monotonic()
+    conn: http.client.HTTPConnection | None = None
+    with _KA_LOCK:
+        entry = _KA_POOL.pop(key, None)
+    if entry is not None:
+        cached_conn, last_used = entry
+        if (now - last_used) <= _KA_IDLE_TTL_SECONDS:
+            conn = cached_conn
+        else:
+            _close_conn_quiet(cached_conn)
+    if conn is not None:
+        conn.timeout = timeout
+        if getattr(conn, "sock", None) is not None:
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:
+                _close_conn_quiet(conn)
+                conn = None
+    if conn is None:
+        if is_https and force_ipv4:
+            conn = _IPv4HTTPSConnection(host, port, timeout=timeout, context=ctx)
+        elif is_https:
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    return conn
+
+
+def _put_ka_conn(
+    host: str,
+    port: int,
+    is_https: bool,
+    force_ipv4: bool,
+    conn: http.client.HTTPConnection,
+) -> None:
+    key = (host, port, is_https, force_ipv4)
+    with _KA_LOCK:
+        old_entry = _KA_POOL.get(key)
+        _KA_POOL[key] = (conn, time.monotonic())
+    if old_entry is not None and old_entry[0] is not conn:
+        _close_conn_quiet(old_entry[0])
+
+
 def http_json_for_provider(
     provider_id: str,
     provider_cfg: dict[str, Any],
@@ -517,6 +585,7 @@ def http_json_for_provider(
     method: str = "GET",
     payload: dict[str, Any] | None = None,
     timeout: int = 180,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     api_key = str(provider_cfg.get("api_key") or "").strip()
     if not api_key:
@@ -529,34 +598,80 @@ def http_json_for_provider(
         raise ValueError(f"base_url is not configured for provider '{provider_id}'.")
 
     url = f"{base_url}{path}"
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.hostname or ""
+    is_https = parsed.scheme == "https"
+    port = parsed.port or (443 if is_https else 80)
+    req_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    data = (
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if payload is not None
+        else None
+    )
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Accept": "application/json",
         "User-Agent": "api-router-mcp/3.0.0",
+        "Connection": "keep-alive",
     }
     if str(provider_cfg.get("auth_style") or "both").lower() != "bearer":
         headers["x-api-key"] = api_key
     if data is not None:
         headers["Content-Type"] = "application/json"
+    if isinstance(extra_headers, dict):
+        for hk, hv in extra_headers.items():
+            if hk and hv is not None and str(hv).strip():
+                headers[str(hk)] = str(hv).strip()
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     ctx = _make_ssl_context()
     force_ipv4 = bool(provider_cfg.get("force_ipv4", True))
-    is_https = urllib.parse.urlparse(url).scheme == "https"
+    retryable_conn_errs = (
+        http.client.RemoteDisconnected,
+        http.client.BadStatusLine,
+        BrokenPipeError,
+        ConnectionResetError,
+        ConnectionAbortedError,
+    )
 
+    last_err: Exception | None = None
+    for attempt in range(2):
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = _get_ka_conn(host, port, is_https, force_ipv4, timeout, ctx)
+            conn.request(method, req_path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            conn_hdr = str(resp.getheader("Connection") or "").lower()
+            should_close = "close" in conn_hdr
+            if resp.status >= 400:
+                if should_close:
+                    _close_conn_quiet(conn)
+                else:
+                    _put_ka_conn(host, port, is_https, force_ipv4, conn)
+                body = raw.decode("utf-8", errors="replace")[:500]
+                raise RuntimeError(f"API HTTP {resp.status}: {body}")
+            if should_close:
+                _close_conn_quiet(conn)
+            else:
+                _put_ka_conn(host, port, is_https, force_ipv4, conn)
+            return json.loads(raw.decode("utf-8"))
+        except RuntimeError:
+            raise
+        except retryable_conn_errs as exc:
+            _close_conn_quiet(conn)
+            last_err = exc
+            if attempt == 0:
+                continue
+        except (urllib.error.URLError, OSError) as exc:
+            _close_conn_quiet(conn)
+            last_err = exc
+            if is_https and force_ipv4 and attempt == 0:
+                force_ipv4 = False
+                continue
+            break
+
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        if is_https and force_ipv4:
-            opener = urllib.request.build_opener(_IPv4HTTPSHandler(context=ctx))
-            try:
-                with opener.open(req, timeout=timeout) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError:
-                raise
-            except (urllib.error.URLError, OSError):
-                # Fall back to standard dual-stack only if IPv4 route itself fails.
-                with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
@@ -564,6 +679,8 @@ def http_json_for_provider(
         raise RuntimeError(f"API HTTP {exc.code}: {body}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Failed to reach API: {exc.reason}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Failed to reach API: {last_err or exc}") from exc
 
 
 def fetch_provider_models(provider_id: str | None = None, timeout: int = 20) -> tuple[str, list[str], int]:

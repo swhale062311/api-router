@@ -437,11 +437,13 @@ def _run_chat(args: dict[str, Any], use_reasoner: bool) -> str:
     }
     base_url_low = str(pcfg.get("base_url") or "").lower()
     is_deepseek_off = "api.deepseek.com" in base_url_low
+    is_ds_flash = "deepseek" in model.lower() and "flash" in model.lower()
+    supports_thinking_toggle = is_deepseek_off or is_ds_flash
     raw_thinking = args.get("thinking_enabled")
     thinking_enabled: bool | None = raw_thinking if isinstance(raw_thinking, bool) else None
     raw_effort = args.get("reasoning_effort")
     reasoning_effort = str(raw_effort).strip().lower() if isinstance(raw_effort, str) and raw_effort.strip() else None
-    if is_deepseek_off and thinking_enabled is None and reasoning_effort is None:
+    if supports_thinking_toggle and thinking_enabled is None and reasoning_effort is None:
         if use_reasoner:
             thinking_enabled = True
         elif "flash" in model.lower():
@@ -456,9 +458,17 @@ def _run_chat(args: dict[str, Any], use_reasoner: bool) -> str:
     thinking_label, _ = agent_runtime.apply_thinking_controls(
         payload,
         is_deepseek_off=is_deepseek_off,
+        supports_thinking_toggle=supports_thinking_toggle,
         thinking_enabled=thinking_enabled,
         reasoning_effort=reasoning_effort,
     )
+    cache_key = agent_runtime.make_cache_affinity_key(
+        model=model,
+        system_prompt=system_prompt if isinstance(system_prompt, str) else "",
+    )
+    if isinstance(system_prompt, str) and system_prompt.strip():
+        payload["prompt_cache_key"] = cache_key
+    affinity_headers = {"x-session-id": cache_key, "x-prompt-cache-key": cache_key}
     peak_hour_now = is_deepseek_off and agent_runtime.is_deepseek_peak_hour()
     initial_max_tokens = int(args["max_tokens"]) if "max_tokens" in args and args["max_tokens"] is not None else 0
 
@@ -467,6 +477,7 @@ def _run_chat(args: dict[str, Any], use_reasoner: bool) -> str:
         method: str = "GET",
         payload: dict[str, Any] | None = None,
         timeout: int = 180,
+        extra_headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         return store.http_json_for_provider(
             pid,
@@ -475,6 +486,7 @@ def _run_chat(args: dict[str, Any], use_reasoner: bool) -> str:
             method=method,
             payload=payload,
             timeout=timeout,
+            extra_headers=extra_headers,
         )
 
     result, effective_max_tokens, split_events = agent_runtime.call_completion_with_timeout_split(
@@ -483,6 +495,7 @@ def _run_chat(args: dict[str, Any], use_reasoner: bool) -> str:
         initial_max_tokens=initial_max_tokens,
         on_log=agent_runtime._append_log,
         allow_continue=True,
+        extra_headers=affinity_headers,
     )
     choices = result.get("choices") or []
     if not choices:
@@ -501,17 +514,19 @@ def _run_chat(args: dict[str, Any], use_reasoner: bool) -> str:
         parts.append(content)
     split_part = f", auto_split=[{', '.join(split_events)}]" if split_events else ""
     lock_part = f", locks={'; '.join(lock_notes)}" if lock_notes else ""
-    think_part = f", thinking={thinking_label}" if is_deepseek_off else ""
+    think_part = f", thinking={thinking_label}" if supports_thinking_toggle else ""
     peak_part = ", cost_note=PEAK_2X" if peak_hour_now else ""
     if usage:
         um = agent_runtime.extract_usage_metrics(usage)
         cache_part = ""
-        if um["prompt_tokens"] > 0 and (um["cache_hit_tokens"] > 0 or is_deepseek_off):
+        if um["prompt_tokens"] > 0:
             hit_pct = round(100.0 * um["cache_hit_tokens"] / um["prompt_tokens"], 1)
-            cache_part = f", cache_hit={um['cache_hit_tokens']}, cache_miss={um['cache_miss_tokens']} ({hit_pct}%)"
+            cw_part = f", cache_write={um['cache_write_tokens']}" if um["cache_write_tokens"] > 0 else ""
+            cache_part = f", cache_hit={um['cache_hit_tokens']}, cache_miss={um['cache_miss_tokens']} ({hit_pct}%){cw_part}"
         reason_part = f", reasoning_tokens={um['reasoning_tokens']}" if um["reasoning_tokens"] > 0 else ""
+        cost_part = f", cost=${um['cost_micros'] / 1_000_000:.6f}" if um["cost_micros"] > 0 else ""
         parts.append(
-            f"\n[provider={pid}, model={result.get('model', model)}{think_part}{peak_part}, "
+            f"\n[provider={pid}, model={result.get('model', model)}{think_part}{peak_part}{cost_part}, "
             f"max_output_tokens={effective_max_tokens}, "
             f"prompt_tokens={um['prompt_tokens']}{cache_part}, "
             f"completion_tokens={um['completion_tokens']}{reason_part}{split_part}{lock_part}]"
@@ -576,6 +591,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 method: str = "GET",
                 payload: dict[str, Any] | None = None,
                 timeout: int = 180,
+                extra_headers: dict[str, str] | None = None,
             ) -> dict[str, Any]:
                 return store.http_json_for_provider(
                     pid,
@@ -584,6 +600,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                     method=method,
                     payload=payload,
                     timeout=timeout,
+                    extra_headers=extra_headers,
                 )
 
             server_tag = f"api-router:{pid}"

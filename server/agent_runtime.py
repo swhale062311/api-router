@@ -14,8 +14,10 @@ from __future__ import annotations
 import base64
 import datetime as _dt
 import fnmatch
+import hashlib
 import html as _html
 import http.client
+import inspect
 import json
 import mimetypes
 import os
@@ -108,16 +110,22 @@ def is_deepseek_peak_hour(now_utc: _dt.datetime | None = None) -> bool:
 
 
 def extract_usage_metrics(usage: dict[str, Any] | None) -> dict[str, int]:
-    """Extract prompt/completion/cache/reasoning token counts from OpenAI/DeepSeek usage dicts."""
+    """Extract prompt/completion/cache/reasoning/cost metrics from OpenAI/DeepSeek/gateway usage dicts."""
     u = usage if isinstance(usage, dict) else {}
     prompt = int(u.get("prompt_tokens") or 0)
     completion = int(u.get("completion_tokens") or 0)
     p_details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
     c_details = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
-    cache_hit = int(
-        u.get("prompt_cache_hit_tokens")
-        if u.get("prompt_cache_hit_tokens") is not None
-        else (p_details.get("cached_tokens") or 0)
+    if u.get("prompt_cache_hit_tokens") is not None:
+        cache_hit = int(u.get("prompt_cache_hit_tokens") or 0)
+    elif u.get("cache_read_tokens") is not None:
+        cache_hit = int(u.get("cache_read_tokens") or 0)
+    else:
+        cache_hit = int(p_details.get("cached_tokens") or 0)
+    cache_write = int(
+        u.get("cache_write_tokens")
+        if u.get("cache_write_tokens") is not None
+        else (p_details.get("cache_creation_tokens") or 0)
     )
     if u.get("prompt_cache_miss_tokens") is not None:
         cache_miss = int(u.get("prompt_cache_miss_tokens") or 0)
@@ -125,24 +133,158 @@ def extract_usage_metrics(usage: dict[str, Any] | None) -> dict[str, int]:
         cache_miss = max(0, prompt - cache_hit)
     else:
         cache_miss = prompt
-    reasoning = int(c_details.get("reasoning_tokens") or 0)
+    reasoning = int(
+        c_details.get("reasoning_tokens")
+        if c_details.get("reasoning_tokens") is not None
+        else (u.get("reasoning_tokens") or 0)
+    )
+    cost_micros = int(u.get("cost_micros") or 0)
     return {
         "prompt_tokens": prompt,
         "completion_tokens": completion,
         "cache_hit_tokens": cache_hit,
         "cache_miss_tokens": cache_miss,
+        "cache_write_tokens": cache_write,
         "reasoning_tokens": reasoning,
+        "cost_micros": cost_micros,
     }
+
+
+def make_cache_affinity_key(
+    *,
+    session_id: str | None = None,
+    workspace: Path | str | None = None,
+    model: str = "",
+    system_prompt: str = "",
+) -> str:
+    """Return a stable, ASCII-safe cache affinity key for prompt_cache_key / x-session-id."""
+    if session_id:
+        safe = _safe_session_id(session_id)
+        if safe:
+            return f"ar-{safe}"[:64]
+    raw = f"{workspace or ''}|{model}|{system_prompt[:256]}"
+    digest = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:20]
+    return f"ar-{digest}"
+
+
+def _is_cache_key_param_error(exc: Exception) -> bool:
+    s = str(exc).lower()
+    if "api http 400" not in s and "api http 422" not in s:
+        return False
+    return "prompt_cache_key" in s
+
+
+def _is_cache_control_param_error(exc: Exception) -> bool:
+    s = str(exc).lower()
+    if "api http 400" not in s and "api http 422" not in s:
+        return False
+    return "cache_control" in s or "ephemeral" in s
+
+
+def _is_tool_choice_none_error(exc: Exception) -> bool:
+    s = str(exc).lower()
+    if "api http 400" not in s and "api http 422" not in s:
+        return False
+    return "tool_choice" in s
+
+
+def _call_http_json(
+    http_json_fn: Callable[..., dict[str, Any]],
+    path: str,
+    *,
+    method: str = "POST",
+    payload: dict[str, Any] | None = None,
+    timeout: int = 180,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Call http_json_fn passing extra_headers only when supported by its signature."""
+    if extra_headers:
+        try:
+            sig = inspect.signature(http_json_fn)
+            if "extra_headers" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return http_json_fn(
+                    path,
+                    method=method,
+                    payload=payload,
+                    timeout=timeout,
+                    extra_headers=extra_headers,
+                )
+        except (TypeError, ValueError):
+            pass
+    return http_json_fn(path, method=method, payload=payload, timeout=timeout)
+
+
+def compute_prefix_fingerprint(
+    *,
+    sys_prompt: str,
+    tools: list[dict[str, Any]],
+    model: str,
+    thinking_label: str,
+    read_only: bool,
+    allow_commands: bool,
+    allow_browser: bool,
+) -> dict[str, str]:
+    """Compute stable hashes of cache-sensitive prompt prefix components."""
+    def _h(val: str) -> str:
+        return hashlib.sha256(val.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+    return {
+        "sys": _h(sys_prompt),
+        "tools": _h(json.dumps(tools, ensure_ascii=False, separators=(",", ":"))),
+        "model": model,
+        "thinking": thinking_label,
+        "flags": f"ro={int(read_only)},cmd={int(allow_commands)},br={int(allow_browser)}",
+    }
+
+
+def apply_anthropic_cache_control(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    """Add ephemeral cache_control breakpoints for Claude models on OpenAI-compatible gateways."""
+    cc = {"type": "ephemeral"}
+    out_tools: list[dict[str, Any]] | None = None
+    if tools:
+        out_tools = [dict(t) for t in tools]
+        out_tools[-1] = {**out_tools[-1], "cache_control": dict(cc)}
+
+    out_msgs: list[dict[str, Any]] = []
+    for idx, m in enumerate(messages):
+        cm = dict(m)
+        if idx == 0 and cm.get("role") == "system" and isinstance(cm.get("content"), str) and cm["content"]:
+            cm["content"] = [{"type": "text", "text": cm["content"], "cache_control": dict(cc)}]
+        out_msgs.append(cm)
+
+    if len(out_msgs) >= 3:
+        target_idx = len(out_msgs) - 2
+        tm = out_msgs[target_idx]
+        content = tm.get("content")
+        if isinstance(content, str) and content:
+            out_msgs[target_idx] = {
+                **tm,
+                "content": [{"type": "text", "text": content, "cache_control": dict(cc)}],
+            }
+        elif isinstance(content, list) and content:
+            parts = [dict(p) if isinstance(p, dict) else p for p in content]
+            for j in range(len(parts) - 1, -1, -1):
+                if isinstance(parts[j], dict) and parts[j].get("type") == "text":
+                    parts[j] = {**parts[j], "cache_control": dict(cc)}
+                    out_msgs[target_idx] = {**tm, "content": parts}
+                    break
+    return out_msgs, out_tools
 
 
 def apply_thinking_controls(
     payload: dict[str, Any],
     *,
     is_deepseek_off: bool,
+    supports_thinking_toggle: bool = False,
     thinking_enabled: bool | None = None,
     reasoning_effort: str | None = None,
 ) -> tuple[str, bool]:
-    """Apply DeepSeek official thinking controls safely.
+    """Apply DeepSeek thinking controls safely (api.deepseek.com & compatible gateways).
 
     Returns (label, thinking_is_disabled).
     Never mixes thinking={'type':'disabled'} with a non-'none' reasoning_effort.
@@ -153,7 +295,7 @@ def apply_thinking_controls(
     if effort and effort not in VALID_REASONING_EFFORTS:
         effort = ""
 
-    if not is_deepseek_off:
+    if not (is_deepseek_off or supports_thinking_toggle):
         return "default", False
 
     if thinking_enabled is False or (thinking_enabled is None and effort == "none"):
@@ -421,6 +563,7 @@ def call_completion_with_timeout_split(
     on_log: Callable[[str], None] | None = None,
     allow_continue: bool = True,
     max_continuations: int = MAX_AUTO_CONTINUATIONS,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], int, list[str]]:
     """Send a chat completion request; on timeout/output-limit step down max_tokens and auto-continue if truncated."""
     active_cap = int(initial_max_tokens or 0)
@@ -437,6 +580,8 @@ def call_completion_with_timeout_split(
         attempt_idx = 0
         output_limit_retries = 0
         stripped_thinking_param = False
+        stripped_cache_key = False
+        stripped_tools_cont = False
         while True:
             timeout_sec = TIMEOUT_RETRY_SECONDS[min(attempt_idx, len(TIMEOUT_RETRY_SECONDS) - 1)]
             payload = dict(base_payload)
@@ -444,17 +589,48 @@ def call_completion_with_timeout_split(
             if stripped_thinking_param:
                 payload.pop("thinking", None)
                 payload.pop("reasoning_effort", None)
+            if stripped_cache_key:
+                payload.pop("prompt_cache_key", None)
             if strip_tools:
-                payload.pop("tools", None)
-                payload.pop("tool_choice", None)
+                if stripped_tools_cont or not payload.get("tools"):
+                    payload.pop("tools", None)
+                    payload.pop("tool_choice", None)
+                else:
+                    payload["tool_choice"] = "none"
             if active_cap > 0:
                 payload["max_tokens"] = active_cap
             else:
                 payload.pop("max_tokens", None)
 
             try:
-                return http_json_fn("/chat/completions", method="POST", payload=payload, timeout=timeout_sec)
+                return _call_http_json(
+                    http_json_fn,
+                    "/chat/completions",
+                    method="POST",
+                    payload=payload,
+                    timeout=timeout_sec,
+                    extra_headers=extra_headers,
+                )
             except Exception as exc:  # noqa: BLE001
+                if (
+                    strip_tools
+                    and not stripped_tools_cont
+                    and payload.get("tool_choice") == "none"
+                    and _is_tool_choice_none_error(exc)
+                ):
+                    stripped_tools_cont = True
+                    events.append("cont_strip_tools")
+                    _log(f"[cont-fallback] stripped tools after tool_choice=none rejected: {exc}")
+                    continue
+                if (
+                    not stripped_cache_key
+                    and "prompt_cache_key" in payload
+                    and _is_cache_key_param_error(exc)
+                ):
+                    stripped_cache_key = True
+                    events.append("cache_key_fallback")
+                    _log(f"[cache-key-fallback] stripped prompt_cache_key after: {exc}")
+                    continue
                 if (
                     not stripped_thinking_param
                     and ("thinking" in payload or "reasoning_effort" in payload)
@@ -515,7 +691,9 @@ def call_completion_with_timeout_split(
     total_completion = u0["completion_tokens"]
     total_cache_hit = u0["cache_hit_tokens"]
     total_cache_miss = u0["cache_miss_tokens"]
+    total_cache_write = u0["cache_write_tokens"]
     total_reasoning_tokens = u0["reasoning_tokens"]
+    total_cost_micros = u0["cost_micros"]
     cont_count = 0
 
     while finish_reason == "length" and cont_count < max_continuations:
@@ -547,7 +725,9 @@ def call_completion_with_timeout_split(
         total_completion += un["completion_tokens"]
         total_cache_hit += un["cache_hit_tokens"]
         total_cache_miss += un["cache_miss_tokens"]
+        total_cache_write += un["cache_write_tokens"]
         total_reasoning_tokens += un["reasoning_tokens"]
+        total_cost_micros += un["cost_micros"]
         if nxt_reasoning:
             merged_reasoning = (merged_reasoning + "\n" + nxt_reasoning).strip()
         if not nxt_content:
@@ -574,7 +754,11 @@ def call_completion_with_timeout_split(
             "total_tokens": total_prompt + total_completion,
             "prompt_cache_hit_tokens": total_cache_hit,
             "prompt_cache_miss_tokens": total_cache_miss,
+            "cache_read_tokens": total_cache_hit,
+            "cache_write_tokens": total_cache_write,
         }
+        if total_cost_micros > 0:
+            merged_usage["cost_micros"] = total_cost_micros
         if total_reasoning_tokens > 0:
             merged_usage["completion_tokens_details"] = {
                 **(usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}),
@@ -742,7 +926,10 @@ def _trim_messages_at_user_boundary(
     return []
 
 
-def _load_session_messages(session_id: str, reset_session: bool) -> list[dict[str, Any]]:
+def _load_session_with_meta(
+    session_id: str,
+    reset_session: bool,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
     path = _session_path(session_id)
     if reset_session:
         try:
@@ -750,18 +937,25 @@ def _load_session_messages(session_id: str, reset_session: bool) -> list[dict[st
                 path.unlink()
         except OSError:
             pass
-        return []
+        return [], {}
     if not path.exists():
-        return []
+        return [], {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         saved = data.get("messages") if isinstance(data, dict) else None
+        meta = data.get("prefix_fingerprint") if isinstance(data, dict) else None
+        fp = {str(k): str(v) for k, v in meta.items()} if isinstance(meta, dict) else {}
         if isinstance(saved, list):
             non_sys = [m for m in saved if isinstance(m, dict) and m.get("role") != "system"]
-            return _trim_messages_at_user_boundary(non_sys)
+            return _trim_messages_at_user_boundary(non_sys), fp
     except Exception:  # noqa: BLE001
-        return []
-    return []
+        return [], {}
+    return [], {}
+
+
+def _load_session_messages(session_id: str, reset_session: bool) -> list[dict[str, Any]]:
+    msgs, _ = _load_session_with_meta(session_id, reset_session=reset_session)
+    return msgs
 
 
 def _save_session_messages(
@@ -771,18 +965,21 @@ def _save_session_messages(
     workspace: Path,
     *,
     drop_all_reasoning: bool = False,
+    prefix_fingerprint: dict[str, str] | None = None,
 ) -> None:
     path = _session_path(session_id)
     non_sys = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
     stripped = _strip_images_from_messages(non_sys, drop_all_reasoning=drop_all_reasoning)
     trimmed = _trim_messages_at_user_boundary(stripped)
-    payload = {
+    payload: dict[str, Any] = {
         "session_id": session_id,
         "updated_at": _dt.datetime.now().isoformat(timespec="seconds"),
         "model": model,
         "workspace": str(workspace),
         "messages": trimmed,
     }
+    if prefix_fingerprint:
+        payload["prefix_fingerprint"] = prefix_fingerprint
     try:
         path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
@@ -1856,9 +2053,7 @@ def _default_system_prompt(
             "- Keep replies concise and focused; avoid repeating large code blocks in the final answer.\n"
         )
     return (
-        "You are an autonomous software engineering and browser agent operating inside "
-        f"workspace: {workspace}\n"
-        f"Available tool groups: {', '.join(caps)}.\n\n"
+        "You are an autonomous software engineering and browser agent.\n\n"
         "Working rules:\n"
         "1. Inspect relevant files before editing.\n"
         "2. Make minimal, exact edits matching the existing style (edit_file requires unique target unless replace_all=true).\n"
@@ -1870,6 +2065,9 @@ def _default_system_prompt(
         "7. Remember Windows PowerShell 5.1 syntax (use ';' instead of '&&'/'||').\n"
         "8. When finished, reply concisely in the user's language with exact file paths, verified test/command "
         "outputs, or browser/visual findings."
+        f"\n\nRuntime context:\n"
+        f"- Workspace: {workspace}\n"
+        f"- Available tool groups: {', '.join(caps)}."
         f"{compact_rules}"
     )
 
@@ -1897,17 +2095,21 @@ def run_agent(
     model = str(args.get("model") or default_model).strip() or default_model
     compact_io = bool(args.get("compact_io", False))
     is_deepseek_off = bool(args.get("_is_deepseek_official", False))
+    is_ds_flash = "deepseek" in model.lower() and "flash" in model.lower()
+    is_claude_model = "claude" in model.lower()
+    supports_thinking_toggle = is_deepseek_off or is_ds_flash
     raw_thinking = args.get("thinking_enabled")
     thinking_enabled: bool | None = raw_thinking if isinstance(raw_thinking, bool) else None
     raw_effort = args.get("reasoning_effort")
     reasoning_effort = str(raw_effort).strip().lower() if isinstance(raw_effort, str) and raw_effort.strip() else None
-    if is_deepseek_off and thinking_enabled is None and reasoning_effort is None:
+    if supports_thinking_toggle and thinking_enabled is None and reasoning_effort is None:
         if "flash" in model.lower():
             thinking_enabled = False
     probe_payload: dict[str, Any] = {}
     thinking_label, thinking_is_disabled = apply_thinking_controls(
         probe_payload,
         is_deepseek_off=is_deepseek_off,
+        supports_thinking_toggle=supports_thinking_toggle,
         thinking_enabled=thinking_enabled,
         reasoning_effort=reasoning_effort,
     )
@@ -1942,8 +2144,17 @@ def run_agent(
         allow_browser=allow_browser,
         io_profile=io_profile,
     )
+    history: list[dict[str, Any]] = []
+    prev_fp: dict[str, str] = {}
+    if session_id:
+        history, prev_fp = _load_session_with_meta(session_id, reset_session=reset_session)
+
+    user_task_content = task.strip()
     if extra_sys:
-        sys_prompt = f"{sys_prompt}\n\nAdditional instructions:\n{extra_sys}"
+        if history:
+            user_task_content = f"[Additional instructions for this turn]\n{extra_sys}\n\n{user_task_content}"
+        else:
+            sys_prompt = f"{sys_prompt}\n\nAdditional instructions:\n{extra_sys}"
 
     tools = _build_agent_tool_schemas(
         read_only=read_only,
@@ -1951,13 +2162,28 @@ def run_agent(
         allow_browser=allow_browser,
     )
 
-    history: list[dict[str, Any]] = []
-    if session_id:
-        history = _load_session_messages(session_id, reset_session=reset_session)
+    cur_fp = compute_prefix_fingerprint(
+        sys_prompt=sys_prompt,
+        tools=tools,
+        model=model,
+        thinking_label=thinking_label,
+        read_only=read_only,
+        allow_commands=allow_commands,
+        allow_browser=allow_browser,
+    )
+    cache_drift_keys = [k for k in ("sys", "tools", "model", "thinking", "flags") if prev_fp and prev_fp.get(k) != cur_fp.get(k)]
+
+    cache_key = make_cache_affinity_key(
+        session_id=session_id,
+        workspace=workspace,
+        model=model,
+        system_prompt=sys_prompt,
+    )
+    affinity_headers = {"x-session-id": cache_key, "x-prompt-cache-key": cache_key}
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
     messages.extend(history)
-    messages.append({"role": "user", "content": task.strip()})
+    messages.append({"role": "user", "content": user_task_content})
 
     files_modified: list[str] = []
     commands_run: list[str] = []
@@ -1968,23 +2194,33 @@ def run_agent(
     total_completion_tokens = 0
     total_cache_hit_tokens = 0
     total_cache_miss_tokens = 0
+    total_cache_write_tokens = 0
     total_reasoning_tokens = 0
+    total_cost_micros = 0
     steps_used = 0
     final_answer = ""
     vision_disabled_fallback = False
     thinking_param_disabled = False
+    cache_key_param_disabled = False
+    cache_ctrl_disabled = False
     browser = _BrowserSession(workspace, headless=browser_headless)
 
     ts = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
+        drift_line = (
+            f"[cache-warn] prefix drift on session={session_id}: changed={','.join(cache_drift_keys)}\n"
+            if cache_drift_keys
+            else ""
+        )
         AGENT_LOG_PATH.write_text(
             f"=== {server_name} agent v2.1.0 run @ {ts} ===\n"
             f"model={model} io_profile={io_profile['name']} thinking={thinking_label} "
-            f"peak_hour={peak_hour_now} max_input_chars={io_profile['max_input_chars']} "
+            f"cache_key={cache_key} peak_hour={peak_hour_now} max_input_chars={io_profile['max_input_chars']} "
             f"max_output_tokens={max_output_tokens} workspace={workspace} session_id={session_id} reset_session={reset_session} "
             f"history_loaded={len(history)} max_steps={max_steps} "
             f"read_only={read_only} allow_commands={allow_commands} "
             f"allow_browser={allow_browser} browser_headless={browser_headless}\n"
+            f"{drift_line}"
             f"task={task.strip()[:500]}\n",
             encoding="utf-8",
         )
@@ -2085,7 +2321,7 @@ def run_agent(
         raise ValueError(f"Unknown or disabled tool: {name}")
 
     def _call_model() -> dict[str, Any]:
-        nonlocal vision_disabled_fallback, compactions, active_max_output_tokens, thinking_param_disabled
+        nonlocal vision_disabled_fallback, compactions, active_max_output_tokens, thinking_param_disabled, cache_key_param_disabled, cache_ctrl_disabled
         c = _compact_messages_to_budget(
             messages,
             int(io_profile["max_input_chars"]),
@@ -2129,25 +2365,57 @@ def run_agent(
 
         while True:
             timeout_sec = TIMEOUT_RETRY_SECONDS[min(attempt_idx, len(TIMEOUT_RETRY_SECONDS) - 1)]
+            wire_msgs = _build_wire(extra_hint)
+            wire_tools = tools
+            if is_claude_model and not cache_ctrl_disabled:
+                wire_msgs, wire_tools = apply_anthropic_cache_control(wire_msgs, tools)
             payload: dict[str, Any] = {
                 "model": model,
-                "messages": _build_wire(extra_hint),
-                "tools": tools,
+                "messages": wire_msgs,
+                "tools": wire_tools,
                 "tool_choice": "auto",
                 "stream": False,
             }
+            if not cache_key_param_disabled and cache_key:
+                payload["prompt_cache_key"] = cache_key
             if not thinking_param_disabled:
                 apply_thinking_controls(
                     payload,
                     is_deepseek_off=is_deepseek_off,
+                    supports_thinking_toggle=supports_thinking_toggle,
                     thinking_enabled=thinking_enabled,
                     reasoning_effort=reasoning_effort,
                 )
             if active_max_output_tokens > 0:
                 payload["max_tokens"] = active_max_output_tokens
             try:
-                return http_json_fn("/chat/completions", method="POST", payload=payload, timeout=timeout_sec)
+                return _call_http_json(
+                    http_json_fn,
+                    "/chat/completions",
+                    method="POST",
+                    payload=payload,
+                    timeout=timeout_sec,
+                    extra_headers=affinity_headers,
+                )
             except Exception as exc:  # noqa: BLE001
+                if (
+                    is_claude_model
+                    and not cache_ctrl_disabled
+                    and _is_cache_control_param_error(exc)
+                ):
+                    cache_ctrl_disabled = True
+                    split_events.append("cache_ctrl_fallback")
+                    _append_log(f"[cache-ctrl-fallback] model={model} rejected cache_control ({exc}); retrying without")
+                    continue
+                if (
+                    not cache_key_param_disabled
+                    and "prompt_cache_key" in payload
+                    and _is_cache_key_param_error(exc)
+                ):
+                    cache_key_param_disabled = True
+                    split_events.append("cache_key_fallback")
+                    _append_log(f"[cache-key-fallback] model={model} rejected prompt_cache_key ({exc}); retrying without")
+                    continue
                 if (
                     not thinking_param_disabled
                     and ("thinking" in payload or "reasoning_effort" in payload)
@@ -2180,7 +2448,12 @@ def run_agent(
                 if not overflow_retried and _is_context_overflow_error(exc):
                     overflow_retried = True
                     tight_budget = max(8_000, int(io_profile["max_input_chars"] * 0.6))
-                    c2 = _compact_messages_to_budget(messages, tight_budget)
+                    c2 = _compact_messages_to_budget(
+                        messages,
+                        tight_budget,
+                        low_water_ratio=0.55,
+                        preserve_reasoning_on_tool_calls=not thinking_is_disabled,
+                    )
                     compactions += c2
                     _append_log(f"[overflow-retry] compacted {c2} item(s) to budget={tight_budget} after: {exc}")
                     continue
@@ -2215,7 +2488,17 @@ def run_agent(
             total_completion_tokens += u_step["completion_tokens"]
             total_cache_hit_tokens += u_step["cache_hit_tokens"]
             total_cache_miss_tokens += u_step["cache_miss_tokens"]
+            total_cache_write_tokens += u_step["cache_write_tokens"]
             total_reasoning_tokens += u_step["reasoning_tokens"]
+            total_cost_micros += u_step["cost_micros"]
+            if u_step["prompt_tokens"] > 0:
+                step_pct = round(100.0 * u_step["cache_hit_tokens"] / u_step["prompt_tokens"], 1)
+                cost_bit = f" micros={u_step['cost_micros']}" if u_step["cost_micros"] > 0 else ""
+                _append_log(
+                    f"[step {step}] USAGE pt={u_step['prompt_tokens']} hit={u_step['cache_hit_tokens']} "
+                    f"miss={u_step['cache_miss_tokens']} ({step_pct}%) ct={u_step['completion_tokens']} "
+                    f"rt={u_step['reasoning_tokens']}{cost_bit}"
+                )
             model_used = result.get("model", model)
 
             choices = result.get("choices") or []
@@ -2234,20 +2517,21 @@ def run_agent(
                 if finish_reason == "length" and content_str:
                     cont_count = 0
                     cont_started = time.monotonic()
-                    base_wire = [
-                        (
-                            {
+                    base_wire: list[dict[str, Any]] = []
+                    for m in messages:
+                        if isinstance(m.get("content"), list):
+                            cm = {
                                 **m,
                                 "content": [
                                     {k: v for k, v in p.items() if k != "_label"} if isinstance(p, dict) else p
                                     for p in m["content"]
                                 ],
                             }
-                            if isinstance(m.get("content"), list)
-                            else m
-                        )
-                        for m in messages
-                    ]
+                        else:
+                            cm = dict(m)
+                        if thinking_is_disabled:
+                            cm.pop("reasoning_content", None)
+                        base_wire.append(cm)
                     while (
                         finish_reason == "length"
                         and cont_count < MAX_AUTO_CONTINUATIONS
@@ -2267,12 +2551,17 @@ def run_agent(
                                     ),
                                 },
                             ],
+                            "tools": tools,
+                            "tool_choice": "none",
                             "stream": False,
                         }
+                        if not cache_key_param_disabled and cache_key:
+                            cont_payload["prompt_cache_key"] = cache_key
                         if not thinking_param_disabled:
                             apply_thinking_controls(
                                 cont_payload,
                                 is_deepseek_off=is_deepseek_off,
+                                supports_thinking_toggle=supports_thinking_toggle,
                                 thinking_enabled=thinking_enabled,
                                 reasoning_effort=reasoning_effort,
                             )
@@ -2282,6 +2571,7 @@ def run_agent(
                             initial_max_tokens=active_max_output_tokens,
                             on_log=_append_log,
                             allow_continue=False,
+                            extra_headers=affinity_headers,
                         )
                         split_events.extend(nxt_events)
                         u_nxt = extract_usage_metrics(nxt_res.get("usage"))
@@ -2289,7 +2579,9 @@ def run_agent(
                         total_completion_tokens += u_nxt["completion_tokens"]
                         total_cache_hit_tokens += u_nxt["cache_hit_tokens"]
                         total_cache_miss_tokens += u_nxt["cache_miss_tokens"]
+                        total_cache_write_tokens += u_nxt["cache_write_tokens"]
                         total_reasoning_tokens += u_nxt["reasoning_tokens"]
+                        total_cost_micros += u_nxt["cost_micros"]
                         nxt_choices = nxt_res.get("choices") or []
                         if not nxt_choices:
                             break
@@ -2374,6 +2666,7 @@ def run_agent(
                 model=model,
                 workspace=workspace,
                 drop_all_reasoning=thinking_is_disabled,
+                prefix_fingerprint=cur_fp,
             )
     finally:
         browser.close()
@@ -2381,21 +2674,25 @@ def run_agent(
     session_part = f"session_id={session_id}, " if session_id else ""
     split_part = f"auto_split=[{', '.join(split_events)}], " if split_events else ""
     cache_part = ""
-    if total_prompt_tokens > 0 and (total_cache_hit_tokens > 0 or is_deepseek_off):
+    if total_prompt_tokens > 0:
         hit_pct = round(100.0 * total_cache_hit_tokens / total_prompt_tokens, 1)
+        cw_bit = f", cache_write={total_cache_write_tokens}" if total_cache_write_tokens > 0 else ""
         cache_part = (
-            f"cache_hit={total_cache_hit_tokens}, cache_miss={total_cache_miss_tokens} ({hit_pct}%), "
+            f"cache_hit={total_cache_hit_tokens}, cache_miss={total_cache_miss_tokens} ({hit_pct}%){cw_bit}, "
         )
     reason_part = f"reasoning_tokens={total_reasoning_tokens}, " if total_reasoning_tokens > 0 else ""
+    cost_part = f"cost=${total_cost_micros / 1_000_000:.6f}, " if total_cost_micros > 0 else ""
+    drift_part = f"cache_warn=drift({','.join(cache_drift_keys)}), " if cache_drift_keys else ""
     peak_part = "cost_note=PEAK_2X, " if peak_hour_now else ""
     _append_log(
         f"[usage] prompt={total_prompt_tokens} completion={total_completion_tokens} "
         f"cache_hit={total_cache_hit_tokens} cache_miss={total_cache_miss_tokens} "
-        f"reasoning={total_reasoning_tokens} thinking={thinking_label} peak={peak_hour_now}"
+        f"cache_write={total_cache_write_tokens} reasoning={total_reasoning_tokens} "
+        f"cost_micros={total_cost_micros} thinking={thinking_label} peak={peak_hour_now}"
     )
     footer = (
         f"[agent={server_name}, model={model}, io_profile={io_profile['name']}, "
-        f"thinking={thinking_label}, {peak_part}"
+        f"thinking={thinking_label}, {peak_part}{cost_part}{drift_part}"
         f"max_output_tokens={active_max_output_tokens}, {split_part}"
         f"compactions={compactions}, {session_part}steps={steps_used}, "
         f"prompt_tokens={total_prompt_tokens}, {cache_part}"
