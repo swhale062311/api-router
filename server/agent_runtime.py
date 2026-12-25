@@ -342,7 +342,7 @@ def get_model_io_profile(
             "max_cmd_chars": 16_000,
             "max_browser_chars": 12_000,
             "max_web_chars": 20_000,
-            "max_input_chars": 240_000,
+            "max_input_chars": 480_000,
             "max_output_tokens": 16_384,
             "default_max_steps": 20,
         }
