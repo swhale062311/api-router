@@ -16,6 +16,7 @@ Plugin **Antigravity** hợp nhất mọi API chuẩn OpenAI (OpenAI, DeepSeek, 
   - Tool đọc/tìm/sửa file sandbox trong workspace, chạy lệnh PowerShell, `web_fetch`, và điều khiển trình duyệt Chrome qua Playwright (tùy chọn).
   - Context mặc định trần cao (`3_000_000` chars đầu vào, đọc file tối đa `2_000` dòng / `200_000` chars, terminal `100_000` chars).
   - **Tự động chia nhỏ output khi timeout (`call_completion_with_timeout_split`):** tự hạ dần `max_tokens` khi gặp timeout/`504`/`524`/`408` hoặc lỗi HTTP 400 `max_tokens`, và tự viết tiếp (`finish_reason == "length"`) tối đa 4 lượt.
+  - **Tối ưu chi phí & KV Cache cho DeepSeek Official (`api.deepseek.com`):** tự tắt thinking mode mặc định cho model Flash trong `router_chat`/`router_agent` (bật lại qua `thinking_enabled=true` hoặc `reasoning_effort`, mặc định bật cho `router_reasoner`), profile `dso-cost-safe`, nén JSON tool output (`separators=(",",":")`), compaction có hysteresis (giảm xuống 55% để giữ prefix cache), tự lọc `reasoning_content` cũ khi thinking tắt, hiển thị `cache_hit`/`cache_miss`/`reasoning_tokens` và cảnh báo `PEAK_2X`.
   - Hỗ trợ chế độ `compact_io` nếu bạn dùng provider giới hạn I/O thấp.
 
 ## Cài đặt cho người mới

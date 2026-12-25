@@ -106,6 +106,15 @@ def _build_tools() -> list[dict[str, Any]]:
                         "type": "integer",
                         "description": "Maximum tokens to generate.",
                     },
+                    "thinking_enabled": {
+                        "type": "boolean",
+                        "description": "Optional thinking mode override for DeepSeek official API (defaults to false for flash chat to save cost).",
+                    },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": ["none", "low", "high", "max"],
+                        "description": "Optional reasoning effort level for DeepSeek official API.",
+                    },
                 },
                 "required": ["prompt"],
             },
@@ -144,6 +153,15 @@ def _build_tools() -> list[dict[str, Any]]:
                         "type": "boolean",
                         "description": "Include reasoning_content in output if returned (default: true).",
                         "default": True,
+                    },
+                    "thinking_enabled": {
+                        "type": "boolean",
+                        "description": "Optional thinking mode override for DeepSeek official API (defaults to true for router_reasoner).",
+                    },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": ["none", "low", "high", "max"],
+                        "description": "Optional reasoning effort level for DeepSeek official API.",
                     },
                 },
                 "required": ["prompt"],
@@ -218,6 +236,15 @@ def _build_tools() -> list[dict[str, Any]]:
                     "max_output_tokens": {
                         "type": "integer",
                         "description": "Optional output token cap per API turn.",
+                    },
+                    "thinking_enabled": {
+                        "type": "boolean",
+                        "description": "Optional thinking mode override for DeepSeek official API (defaults to false for flash agent to save cost).",
+                    },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": ["none", "low", "high", "max"],
+                        "description": "Optional reasoning effort level for DeepSeek official API.",
                     },
                     "system_prompt": {
                         "type": "string",
@@ -408,6 +435,17 @@ def _run_chat(args: dict[str, Any], use_reasoner: bool) -> str:
         "messages": messages,
         "stream": False,
     }
+    base_url_low = str(pcfg.get("base_url") or "").lower()
+    is_deepseek_off = "api.deepseek.com" in base_url_low
+    raw_thinking = args.get("thinking_enabled")
+    thinking_enabled: bool | None = raw_thinking if isinstance(raw_thinking, bool) else None
+    raw_effort = args.get("reasoning_effort")
+    reasoning_effort = str(raw_effort).strip().lower() if isinstance(raw_effort, str) and raw_effort.strip() else None
+    if is_deepseek_off and thinking_enabled is None and reasoning_effort is None:
+        if use_reasoner:
+            thinking_enabled = True
+        elif "flash" in model.lower():
+            thinking_enabled = False
     if (
         not use_reasoner
         and "temperature" in args
@@ -415,6 +453,13 @@ def _run_chat(args: dict[str, Any], use_reasoner: bool) -> str:
         and model != "deepseek-reasoner"
     ):
         payload["temperature"] = args["temperature"]
+    thinking_label, _ = agent_runtime.apply_thinking_controls(
+        payload,
+        is_deepseek_off=is_deepseek_off,
+        thinking_enabled=thinking_enabled,
+        reasoning_effort=reasoning_effort,
+    )
+    peak_hour_now = is_deepseek_off and agent_runtime.is_deepseek_peak_hour()
     initial_max_tokens = int(args["max_tokens"]) if "max_tokens" in args and args["max_tokens"] is not None else 0
 
     def _chat_http(
@@ -456,15 +501,23 @@ def _run_chat(args: dict[str, Any], use_reasoner: bool) -> str:
         parts.append(content)
     split_part = f", auto_split=[{', '.join(split_events)}]" if split_events else ""
     lock_part = f", locks={'; '.join(lock_notes)}" if lock_notes else ""
+    think_part = f", thinking={thinking_label}" if is_deepseek_off else ""
+    peak_part = ", cost_note=PEAK_2X" if peak_hour_now else ""
     if usage:
+        um = agent_runtime.extract_usage_metrics(usage)
+        cache_part = ""
+        if um["prompt_tokens"] > 0 and (um["cache_hit_tokens"] > 0 or is_deepseek_off):
+            hit_pct = round(100.0 * um["cache_hit_tokens"] / um["prompt_tokens"], 1)
+            cache_part = f", cache_hit={um['cache_hit_tokens']}, cache_miss={um['cache_miss_tokens']} ({hit_pct}%)"
+        reason_part = f", reasoning_tokens={um['reasoning_tokens']}" if um["reasoning_tokens"] > 0 else ""
         parts.append(
-            f"\n[provider={pid}, model={result.get('model', model)}, "
+            f"\n[provider={pid}, model={result.get('model', model)}{think_part}{peak_part}, "
             f"max_output_tokens={effective_max_tokens}, "
-            f"prompt_tokens={usage.get('prompt_tokens', '?')}, "
-            f"completion_tokens={usage.get('completion_tokens', '?')}{split_part}{lock_part}]"
+            f"prompt_tokens={um['prompt_tokens']}{cache_part}, "
+            f"completion_tokens={um['completion_tokens']}{reason_part}{split_part}{lock_part}]"
         )
     elif split_events or lock_notes:
-        parts.append(f"\n[max_output_tokens={effective_max_tokens}{split_part}{lock_part}]")
+        parts.append(f"\n[max_output_tokens={effective_max_tokens}{think_part}{peak_part}{split_part}{lock_part}]")
     return "\n\n".join(parts) if parts else json.dumps(result)
 
 
@@ -507,6 +560,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             agent_args = dict(args)
             agent_args.pop("provider", None)
             agent_args["model"] = effective_model
+            agent_args["_is_deepseek_official"] = "api.deepseek.com" in str(pcfg.get("base_url") or "").lower()
 
             if "allow_browser" not in agent_args:
                 agent_args["allow_browser"] = bool(cfg.get("allow_browser", True))

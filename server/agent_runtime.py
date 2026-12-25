@@ -91,13 +91,119 @@ IMAGE_EXT_MIME = {
     ".gif": "image/gif",
 }
 
+VALID_REASONING_EFFORTS = ("none", "low", "high", "max")
+
+
+def is_deepseek_peak_hour(now_utc: _dt.datetime | None = None) -> bool:
+    """Return True during DeepSeek official peak pricing hours (2x): 01-04 & 06-10 UTC, Mon-Fri."""
+    dt = now_utc if now_utc is not None else _dt.datetime.now(_dt.timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_dt.timezone.utc)
+    else:
+        dt = dt.astimezone(_dt.timezone.utc)
+    if dt.weekday() >= 5:
+        return False
+    h = dt.hour
+    return (1 <= h < 4) or (6 <= h < 10)
+
+
+def extract_usage_metrics(usage: dict[str, Any] | None) -> dict[str, int]:
+    """Extract prompt/completion/cache/reasoning token counts from OpenAI/DeepSeek usage dicts."""
+    u = usage if isinstance(usage, dict) else {}
+    prompt = int(u.get("prompt_tokens") or 0)
+    completion = int(u.get("completion_tokens") or 0)
+    p_details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    c_details = u.get("completion_tokens_details") if isinstance(u.get("completion_tokens_details"), dict) else {}
+    cache_hit = int(
+        u.get("prompt_cache_hit_tokens")
+        if u.get("prompt_cache_hit_tokens") is not None
+        else (p_details.get("cached_tokens") or 0)
+    )
+    if u.get("prompt_cache_miss_tokens") is not None:
+        cache_miss = int(u.get("prompt_cache_miss_tokens") or 0)
+    elif cache_hit > 0:
+        cache_miss = max(0, prompt - cache_hit)
+    else:
+        cache_miss = prompt
+    reasoning = int(c_details.get("reasoning_tokens") or 0)
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "cache_hit_tokens": cache_hit,
+        "cache_miss_tokens": cache_miss,
+        "reasoning_tokens": reasoning,
+    }
+
+
+def apply_thinking_controls(
+    payload: dict[str, Any],
+    *,
+    is_deepseek_off: bool,
+    thinking_enabled: bool | None = None,
+    reasoning_effort: str | None = None,
+) -> tuple[str, bool]:
+    """Apply DeepSeek official thinking controls safely.
+
+    Returns (label, thinking_is_disabled).
+    Never mixes thinking={'type':'disabled'} with a non-'none' reasoning_effort.
+    """
+    payload.pop("thinking", None)
+    payload.pop("reasoning_effort", None)
+    effort = str(reasoning_effort or "").strip().lower()
+    if effort and effort not in VALID_REASONING_EFFORTS:
+        effort = ""
+
+    if not is_deepseek_off:
+        return "default", False
+
+    if thinking_enabled is False or (thinking_enabled is None and effort == "none"):
+        payload["thinking"] = {"type": "disabled"}
+        return "off", True
+
+    if thinking_enabled is True or effort in ("low", "high", "max"):
+        payload["thinking"] = {"type": "enabled"}
+        if effort in ("low", "high", "max"):
+            payload["reasoning_effort"] = effort
+            label = f"on:{effort}"
+        else:
+            label = "on"
+        payload.pop("temperature", None)
+        payload.pop("presence_penalty", None)
+        payload.pop("frequency_penalty", None)
+        return label, False
+
+    return "default", False
+
+
+def _is_thinking_param_error(exc: Exception) -> bool:
+    s = str(exc).lower()
+    if "api http 400" not in s and "api http 422" not in s:
+        return False
+    return any(k in s for k in ("thinking", "reasoning_effort"))
+
+
 def get_model_io_profile(
     server_name: str,
     model: str,
     compact_io: bool = False,
+    *,
+    is_deepseek_off: bool = False,
 ) -> dict[str, Any]:
-    """Return I/O budget caps (high-ceiling standard profile by default, compact profile when compact_io=True)."""
+    """Return I/O budget caps (standard high-ceiling, dso-cost-safe for api.deepseek.com, compact when enabled)."""
     _ = server_name, model
+
+    if is_deepseek_off and not compact_io:
+        return {
+            "name": "dso-cost-safe",
+            "max_read_lines": 400,
+            "max_read_chars": 24_000,
+            "max_cmd_chars": 16_000,
+            "max_browser_chars": 12_000,
+            "max_web_chars": 20_000,
+            "max_input_chars": 240_000,
+            "max_output_tokens": 16_384,
+            "default_max_steps": 20,
+        }
 
     if compact_io:
         return {
@@ -147,44 +253,64 @@ def _estimate_messages_chars(messages: list[dict[str, Any]]) -> int:
     return total
 
 
-def _compact_messages_to_budget(messages: list[dict[str, Any]], max_chars: int) -> int:
-    """Compact older tool outputs first, then drop oldest completed user turns to fit max_chars."""
+def _compact_messages_to_budget(
+    messages: list[dict[str, Any]],
+    max_chars: int,
+    *,
+    low_water_ratio: float = 0.55,
+    preserve_reasoning_on_tool_calls: bool = True,
+) -> int:
+    """Compact with hysteresis to preserve KV prefix cache.
+
+    Only triggers when estimated chars exceed max_chars, then compacts down to
+    max_chars * low_water_ratio so subsequent turns stay append-only (cache hits).
+    """
     if len(messages) <= 2 or _estimate_messages_chars(messages) <= max_chars:
         return 0
 
+    target_chars = max(8_000, int(max_chars * max(0.3, min(0.95, low_water_ratio))))
     actions = 0
-    # Find start of trailing tool responses so the latest step stays intact.
     protected_from = len(messages)
     while protected_from > 1 and messages[protected_from - 1].get("role") == "tool":
         protected_from -= 1
     if protected_from > 1 and messages[protected_from - 1].get("role") == "assistant" and messages[protected_from - 1].get("tool_calls"):
         protected_from -= 1
 
-    # Pass 1: compact older tool results (and long reasoning_content on older assistant messages).
+    # Pass 0: downgrade older inline images during compaction sweep (keep only latest image).
+    image_indices = [idx for idx in range(1, protected_from) if _message_has_image(messages[idx])]
+    if len(image_indices) > 1:
+        for idx in image_indices[:-1]:
+            actions += _downgrade_images_to_text([messages[idx]])
+
+    # Pass 1: compact older tool results (keep reasoning_content on tool_calls intact to avoid HTTP 400).
     for idx in range(1, protected_from):
         m = messages[idx]
         if m.get("role") == "tool":
             content = str(m.get("content") or "")
-            if len(content) > 480 and not content.startswith("[compacted earlier tool output]"):
+            if len(content) > 600 and not content.startswith("[compacted earlier tool output]"):
                 m["content"] = "[compacted earlier tool output] " + content[:420] + " ..."
                 actions += 1
-        elif m.get("role") == "assistant" and isinstance(m.get("reasoning_content"), str) and len(m["reasoning_content"]) > 300:
+        elif (
+            m.get("role") == "assistant"
+            and isinstance(m.get("reasoning_content"), str)
+            and len(m["reasoning_content"]) > 300
+            and not (preserve_reasoning_on_tool_calls and m.get("tool_calls"))
+        ):
             m["reasoning_content"] = m["reasoning_content"][:250] + " ..."
             actions += 1
-        if _estimate_messages_chars(messages) <= max_chars:
+        if _estimate_messages_chars(messages) <= target_chars:
             return actions
 
     # Pass 2: drop oldest completed turns strictly on a user-message boundary.
     sys_msg = messages[0]
     rest = messages[1:]
-    while len(rest) > 2 and _estimate_messages_chars([sys_msg, *rest]) > max_chars:
+    while len(rest) > 2 and _estimate_messages_chars([sys_msg, *rest]) > target_chars:
         next_user = None
         for idx in range(1, len(rest)):
             if rest[idx].get("role") == "user" and not isinstance(rest[idx].get("content"), list):
                 next_user = idx
                 break
         if next_user is None:
-            # Find any user boundary if plain-text user boundary wasn't found.
             for idx in range(1, len(rest)):
                 if rest[idx].get("role") == "user":
                     next_user = idx
@@ -197,7 +323,7 @@ def _compact_messages_to_budget(messages: list[dict[str, Any]], max_chars: int) 
     if len(rest) < len(messages) - 1:
         messages[:] = [sys_msg, *rest]
 
-    # Pass 3 (last resort): truncate the largest remaining non-system tool output if still way over.
+    # Pass 3 (last resort): truncate the largest remaining non-system tool output if still over hard max_chars.
     if _estimate_messages_chars(messages) > max_chars:
         for idx in range(1, len(messages)):
             m = messages[idx]
@@ -310,10 +436,14 @@ def call_completion_with_timeout_split(
         use_hint = False
         attempt_idx = 0
         output_limit_retries = 0
+        stripped_thinking_param = False
         while True:
             timeout_sec = TIMEOUT_RETRY_SECONDS[min(attempt_idx, len(TIMEOUT_RETRY_SECONDS) - 1)]
             payload = dict(base_payload)
             payload["messages"] = _add_split_retry_hint(messages_list, active_cap) if use_hint and active_cap > 0 else messages_list
+            if stripped_thinking_param:
+                payload.pop("thinking", None)
+                payload.pop("reasoning_effort", None)
             if strip_tools:
                 payload.pop("tools", None)
                 payload.pop("tool_choice", None)
@@ -325,6 +455,15 @@ def call_completion_with_timeout_split(
             try:
                 return http_json_fn("/chat/completions", method="POST", payload=payload, timeout=timeout_sec)
             except Exception as exc:  # noqa: BLE001
+                if (
+                    not stripped_thinking_param
+                    and ("thinking" in payload or "reasoning_effort" in payload)
+                    and _is_thinking_param_error(exc)
+                ):
+                    stripped_thinking_param = True
+                    events.append("thinking_param_fallback")
+                    _log(f"[thinking-fallback] stripped thinking/reasoning_effort after: {exc}")
+                    continue
                 if _is_output_limit_error(exc) and output_limit_retries < 4:
                     suggested = _parse_suggested_output_cap(exc, active_cap)
                     nxt = suggested if suggested is not None else _next_stepdown_output_tokens(active_cap)
@@ -371,8 +510,12 @@ def call_completion_with_timeout_split(
     merged_content = str(first_msg.get("content") or "")
     merged_reasoning = str(first_msg.get("reasoning_content") or "")
     usage = dict(result.get("usage") or {})
-    total_prompt = int(usage.get("prompt_tokens") or 0)
-    total_completion = int(usage.get("completion_tokens") or 0)
+    u0 = extract_usage_metrics(usage)
+    total_prompt = u0["prompt_tokens"]
+    total_completion = u0["completion_tokens"]
+    total_cache_hit = u0["cache_hit_tokens"]
+    total_cache_miss = u0["cache_miss_tokens"]
+    total_reasoning_tokens = u0["reasoning_tokens"]
     cont_count = 0
 
     while finish_reason == "length" and cont_count < max_continuations:
@@ -399,9 +542,12 @@ def call_completion_with_timeout_split(
         nxt_msg = nxt_choice.get("message") or {}
         nxt_content = str(nxt_msg.get("content") or "")
         nxt_reasoning = str(nxt_msg.get("reasoning_content") or "")
-        nxt_usage = nxt_res.get("usage") or {}
-        total_prompt += int(nxt_usage.get("prompt_tokens") or 0)
-        total_completion += int(nxt_usage.get("completion_tokens") or 0)
+        un = extract_usage_metrics(nxt_res.get("usage"))
+        total_prompt += un["prompt_tokens"]
+        total_completion += un["completion_tokens"]
+        total_cache_hit += un["cache_hit_tokens"]
+        total_cache_miss += un["cache_miss_tokens"]
+        total_reasoning_tokens += un["reasoning_tokens"]
         if nxt_reasoning:
             merged_reasoning = (merged_reasoning + "\n" + nxt_reasoning).strip()
         if not nxt_content:
@@ -421,12 +567,20 @@ def call_completion_with_timeout_split(
         merged_choice["finish_reason"] = finish_reason
         result = dict(result)
         result["choices"] = [merged_choice]
-        result["usage"] = {
+        merged_usage = {
             **usage,
             "prompt_tokens": total_prompt,
             "completion_tokens": total_completion,
             "total_tokens": total_prompt + total_completion,
+            "prompt_cache_hit_tokens": total_cache_hit,
+            "prompt_cache_miss_tokens": total_cache_miss,
         }
+        if total_reasoning_tokens > 0:
+            merged_usage["completion_tokens_details"] = {
+                **(usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}),
+                "reasoning_tokens": total_reasoning_tokens,
+            }
+        result["usage"] = merged_usage
 
     return result, active_cap, events
 
@@ -528,8 +682,12 @@ def _session_path(session_id: str) -> Path:
     return SESSIONS_DIR / f"{session_id}.json"
 
 
-def _strip_images_from_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Strip inline base64 image payloads before persisting session history."""
+def _strip_images_from_messages(
+    messages: list[dict[str, Any]],
+    *,
+    drop_all_reasoning: bool = False,
+) -> list[dict[str, Any]]:
+    """Strip inline base64 image payloads (and dead reasoning_content) before persisting session history."""
     cleaned: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role")
@@ -546,11 +704,15 @@ def _strip_images_from_messages(messages: list[dict[str, Any]]) -> list[dict[str
             ).strip()
             copy_msg = dict(msg)
             copy_msg["content"] = text_only or "[image previously inspected]"
+            if drop_all_reasoning:
+                copy_msg.pop("reasoning_content", None)
             cleaned.append(copy_msg)
         else:
             copy_msg = dict(msg)
             # Keep reasoning_content out of persisted cross-turn history to reduce bloat.
-            if role == "assistant" and "reasoning_content" in copy_msg and not copy_msg.get("tool_calls"):
+            if role == "assistant" and "reasoning_content" in copy_msg and (
+                drop_all_reasoning or not copy_msg.get("tool_calls")
+            ):
                 copy_msg.pop("reasoning_content", None)
             cleaned.append(copy_msg)
     return cleaned
@@ -602,10 +764,17 @@ def _load_session_messages(session_id: str, reset_session: bool) -> list[dict[st
     return []
 
 
-def _save_session_messages(session_id: str, messages: list[dict[str, Any]], model: str, workspace: Path) -> None:
+def _save_session_messages(
+    session_id: str,
+    messages: list[dict[str, Any]],
+    model: str,
+    workspace: Path,
+    *,
+    drop_all_reasoning: bool = False,
+) -> None:
     path = _session_path(session_id)
     non_sys = [m for m in messages if isinstance(m, dict) and m.get("role") != "system"]
-    stripped = _strip_images_from_messages(non_sys)
+    stripped = _strip_images_from_messages(non_sys, drop_all_reasoning=drop_all_reasoning)
     trimmed = _trim_messages_at_user_boundary(stripped)
     payload = {
         "session_id": session_id,
@@ -1677,12 +1846,14 @@ def _default_system_prompt(
     if allow_browser:
         caps.append("browser_* (real Google Chrome via Playwright with Vision screenshots)")
     compact_rules = ""
-    if io_profile and str(io_profile.get("name", "")).startswith("compact"):
+    profile_name = str(io_profile.get("name", "")) if io_profile else ""
+    if io_profile and (profile_name.startswith("compact") or profile_name == "dso-cost-safe"):
         compact_rules = (
-            "\nLow-I/O discipline (tight API input/output limits):\n"
+            "\nLow-I/O & cache discipline (cost efficiency):\n"
             f"- Read narrow line slices (<= {io_profile['max_read_lines']} lines) via start_line/end_line instead of full large files.\n"
             "- Use small targeted edit_file patches instead of rewriting large files via write_file.\n"
-            "- Keep responses compact and focused. If a task still has more milestones, complete the current clean slice and state exactly what remains for the next sub-quest.\n"
+            "- Filter noisy shell output (e.g. Select-Object -First/-Last) so tool results stay small.\n"
+            "- Keep replies concise and focused; avoid repeating large code blocks in the final answer.\n"
         )
     return (
         "You are an autonomous software engineering and browser agent operating inside "
@@ -1725,7 +1896,28 @@ def run_agent(
     workspace = _resolve_workspace(args.get("workspace_dir"))
     model = str(args.get("model") or default_model).strip() or default_model
     compact_io = bool(args.get("compact_io", False))
-    io_profile = get_model_io_profile(server_name, model, compact_io=compact_io)
+    is_deepseek_off = bool(args.get("_is_deepseek_official", False))
+    raw_thinking = args.get("thinking_enabled")
+    thinking_enabled: bool | None = raw_thinking if isinstance(raw_thinking, bool) else None
+    raw_effort = args.get("reasoning_effort")
+    reasoning_effort = str(raw_effort).strip().lower() if isinstance(raw_effort, str) and raw_effort.strip() else None
+    if is_deepseek_off and thinking_enabled is None and reasoning_effort is None:
+        if "flash" in model.lower():
+            thinking_enabled = False
+    probe_payload: dict[str, Any] = {}
+    thinking_label, thinking_is_disabled = apply_thinking_controls(
+        probe_payload,
+        is_deepseek_off=is_deepseek_off,
+        thinking_enabled=thinking_enabled,
+        reasoning_effort=reasoning_effort,
+    )
+    peak_hour_now = is_deepseek_off and is_deepseek_peak_hour()
+    io_profile = get_model_io_profile(
+        server_name,
+        model,
+        compact_io=compact_io,
+        is_deepseek_off=is_deepseek_off,
+    )
     default_steps = int(io_profile["default_max_steps"])
     max_steps = _clamp_int(args.get("max_steps"), default_steps, 1, 40)
     caller_max_out = args.get("max_output_tokens")
@@ -1774,16 +1966,21 @@ def run_agent(
     compactions = 0
     total_prompt_tokens = 0
     total_completion_tokens = 0
+    total_cache_hit_tokens = 0
+    total_cache_miss_tokens = 0
+    total_reasoning_tokens = 0
     steps_used = 0
     final_answer = ""
     vision_disabled_fallback = False
+    thinking_param_disabled = False
     browser = _BrowserSession(workspace, headless=browser_headless)
 
     ts = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     try:
         AGENT_LOG_PATH.write_text(
             f"=== {server_name} agent v2.1.0 run @ {ts} ===\n"
-            f"model={model} io_profile={io_profile['name']} max_input_chars={io_profile['max_input_chars']} "
+            f"model={model} io_profile={io_profile['name']} thinking={thinking_label} "
+            f"peak_hour={peak_hour_now} max_input_chars={io_profile['max_input_chars']} "
             f"max_output_tokens={max_output_tokens} workspace={workspace} session_id={session_id} reset_session={reset_session} "
             f"history_loaded={len(history)} max_steps={max_steps} "
             f"read_only={read_only} allow_commands={allow_commands} "
@@ -1888,11 +2085,16 @@ def run_agent(
         raise ValueError(f"Unknown or disabled tool: {name}")
 
     def _call_model() -> dict[str, Any]:
-        nonlocal vision_disabled_fallback, compactions, active_max_output_tokens
-        c = _compact_messages_to_budget(messages, int(io_profile["max_input_chars"]))
+        nonlocal vision_disabled_fallback, compactions, active_max_output_tokens, thinking_param_disabled
+        c = _compact_messages_to_budget(
+            messages,
+            int(io_profile["max_input_chars"]),
+            low_water_ratio=0.55,
+            preserve_reasoning_on_tool_calls=not thinking_is_disabled,
+        )
         if c:
             compactions += c
-            _append_log(f"[compact] trimmed/compacted {c} item(s) to budget={io_profile['max_input_chars']}")
+            _append_log(f"[compact] trimmed/compacted {c} item(s) to budget={io_profile['max_input_chars']} (low_water=55%)")
 
         def _build_wire(extra_hint: str | None = None) -> list[dict[str, Any]]:
             wire: list[dict[str, Any]] = []
@@ -1906,6 +2108,12 @@ def run_agent(
                             clean_parts.append(p)
                     cm = dict(m)
                     cm["content"] = clean_parts
+                    if thinking_is_disabled:
+                        cm.pop("reasoning_content", None)
+                    wire.append(cm)
+                elif thinking_is_disabled and "reasoning_content" in m:
+                    cm = dict(m)
+                    cm.pop("reasoning_content", None)
                     wire.append(cm)
                 else:
                     wire.append(m)
@@ -1928,11 +2136,27 @@ def run_agent(
                 "tool_choice": "auto",
                 "stream": False,
             }
+            if not thinking_param_disabled:
+                apply_thinking_controls(
+                    payload,
+                    is_deepseek_off=is_deepseek_off,
+                    thinking_enabled=thinking_enabled,
+                    reasoning_effort=reasoning_effort,
+                )
             if active_max_output_tokens > 0:
                 payload["max_tokens"] = active_max_output_tokens
             try:
                 return http_json_fn("/chat/completions", method="POST", payload=payload, timeout=timeout_sec)
             except Exception as exc:  # noqa: BLE001
+                if (
+                    not thinking_param_disabled
+                    and ("thinking" in payload or "reasoning_effort" in payload)
+                    and _is_thinking_param_error(exc)
+                ):
+                    thinking_param_disabled = True
+                    split_events.append("thinking_param_fallback")
+                    _append_log(f"[thinking-fallback] model={model} rejected thinking/reasoning_effort ({exc}); retrying without")
+                    continue
                 if (
                     not vision_disabled_fallback
                     and _is_vision_rejection_error(exc)
@@ -1986,9 +2210,12 @@ def run_agent(
         for step in range(1, max_steps + 1):
             steps_used = step
             result = _call_model()
-            usage = result.get("usage") or {}
-            total_prompt_tokens += int(usage.get("prompt_tokens") or 0)
-            total_completion_tokens += int(usage.get("completion_tokens") or 0)
+            u_step = extract_usage_metrics(result.get("usage"))
+            total_prompt_tokens += u_step["prompt_tokens"]
+            total_completion_tokens += u_step["completion_tokens"]
+            total_cache_hit_tokens += u_step["cache_hit_tokens"]
+            total_cache_miss_tokens += u_step["cache_miss_tokens"]
+            total_reasoning_tokens += u_step["reasoning_tokens"]
             model_used = result.get("model", model)
 
             choices = result.get("choices") or []
@@ -2042,6 +2269,13 @@ def run_agent(
                             ],
                             "stream": False,
                         }
+                        if not thinking_param_disabled:
+                            apply_thinking_controls(
+                                cont_payload,
+                                is_deepseek_off=is_deepseek_off,
+                                thinking_enabled=thinking_enabled,
+                                reasoning_effort=reasoning_effort,
+                            )
                         nxt_res, active_max_output_tokens, nxt_events = call_completion_with_timeout_split(
                             http_json_fn,
                             cont_payload,
@@ -2050,9 +2284,12 @@ def run_agent(
                             allow_continue=False,
                         )
                         split_events.extend(nxt_events)
-                        nxt_usage = nxt_res.get("usage") or {}
-                        total_prompt_tokens += int(nxt_usage.get("prompt_tokens") or 0)
-                        total_completion_tokens += int(nxt_usage.get("completion_tokens") or 0)
+                        u_nxt = extract_usage_metrics(nxt_res.get("usage"))
+                        total_prompt_tokens += u_nxt["prompt_tokens"]
+                        total_completion_tokens += u_nxt["completion_tokens"]
+                        total_cache_hit_tokens += u_nxt["cache_hit_tokens"]
+                        total_cache_miss_tokens += u_nxt["cache_miss_tokens"]
+                        total_reasoning_tokens += u_nxt["reasoning_tokens"]
                         nxt_choices = nxt_res.get("choices") or []
                         if not nxt_choices:
                             break
@@ -2074,7 +2311,7 @@ def run_agent(
                 "content": content_str,
                 "tool_calls": tool_calls,
             }
-            if reasoning is not None:
+            if reasoning is not None and not thinking_is_disabled:
                 assistant_msg["reasoning_content"] = reasoning
             messages.append(assistant_msg)
 
@@ -2106,7 +2343,7 @@ def run_agent(
                     {
                         "role": "tool",
                         "tool_call_id": tc_id,
-                        "content": json.dumps(tool_result, ensure_ascii=False),
+                        "content": json.dumps(tool_result, ensure_ascii=False, separators=(",", ":")),
                     }
                 )
 
@@ -2131,17 +2368,38 @@ def run_agent(
             _append_log(f"[stopped] reached max_steps={max_steps}")
 
         if session_id:
-            _save_session_messages(session_id, messages, model=model, workspace=workspace)
+            _save_session_messages(
+                session_id,
+                messages,
+                model=model,
+                workspace=workspace,
+                drop_all_reasoning=thinking_is_disabled,
+            )
     finally:
         browser.close()
 
     session_part = f"session_id={session_id}, " if session_id else ""
     split_part = f"auto_split=[{', '.join(split_events)}], " if split_events else ""
+    cache_part = ""
+    if total_prompt_tokens > 0 and (total_cache_hit_tokens > 0 or is_deepseek_off):
+        hit_pct = round(100.0 * total_cache_hit_tokens / total_prompt_tokens, 1)
+        cache_part = (
+            f"cache_hit={total_cache_hit_tokens}, cache_miss={total_cache_miss_tokens} ({hit_pct}%), "
+        )
+    reason_part = f"reasoning_tokens={total_reasoning_tokens}, " if total_reasoning_tokens > 0 else ""
+    peak_part = "cost_note=PEAK_2X, " if peak_hour_now else ""
+    _append_log(
+        f"[usage] prompt={total_prompt_tokens} completion={total_completion_tokens} "
+        f"cache_hit={total_cache_hit_tokens} cache_miss={total_cache_miss_tokens} "
+        f"reasoning={total_reasoning_tokens} thinking={thinking_label} peak={peak_hour_now}"
+    )
     footer = (
         f"[agent={server_name}, model={model}, io_profile={io_profile['name']}, "
+        f"thinking={thinking_label}, {peak_part}"
         f"max_output_tokens={active_max_output_tokens}, {split_part}"
         f"compactions={compactions}, {session_part}steps={steps_used}, "
-        f"prompt_tokens={total_prompt_tokens}, completion_tokens={total_completion_tokens}, "
+        f"prompt_tokens={total_prompt_tokens}, {cache_part}"
+        f"completion_tokens={total_completion_tokens}, {reason_part}"
         f"files_modified={files_modified}, commands_run={len(commands_run)}, "
         f"urls_visited={urls_visited}, images_inspected={images_inspected}, "
         f"log={AGENT_LOG_PATH}]"
