@@ -200,7 +200,7 @@ def _build_tools() -> list[dict[str, Any]]:
                     },
                     "max_steps": {
                         "type": "integer",
-                        "description": "Maximum tool-calling turns (clamped 1..40).",
+                        "description": "Maximum tool-calling turns (clamped 1..100; omit to use the provider profile default).",
                     },
                     "allow_commands": {
                         "type": "boolean",

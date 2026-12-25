@@ -25,10 +25,15 @@ You can customize your own shortcut table below to quickly route prompts to any 
   - **`external_first`:** Host model plans and reviews, and delegates most coding, multi-file debugging, refactoring, testing, and scripted Chrome browsing to `router_agent` using `default_provider`. Execute natively only for very quick Q&A, 1-line trivial edits, or Antigravity-only features.
   - **`balanced`:** Execute natively for interactive UI/diff review, subagents/swarm, plugins, image-gen, or quick 1–2 step edits; delegate heavy coding, multi-file debugging, test loops, or scripted Chrome browsing to `router_agent`.
   - **`native_first`:** Execute natively by default. Call `router_chat` / `router_reasoner` / `router_agent` only when explicitly requested by the user.
-- **Auto Quest Splitting & KV Cache Protection (when `auto_split_quests=true`):**
-  - Break non-trivial tasks into small, sequential, independently verifiable **micro-quests** (1–2 files or 1 focused step per `router_agent` call).
-  - Pass narrow file hints/line ranges, prefer targeted `edit_file` patches over rewriting full files, and keep `max_steps` small (8–14).
-  - **Preserve KV Prefix Cache within the same project/workspace:** REUSE the same `session_id` with `reset_session=false` across sequential micro-quests of the same task/project (and keep `read_only`, `allow_commands`, `allow_browser` stable) so upstream prompt cache stays warm. Only pass `reset_session=true` when switching to an **unrelated** project/task or when explicitly starting fresh.
+- **Quest Mode (controlled by `auto_split_quests` from `router_status`):**
+  - **When `auto_split_quests=false` (Free Harness Mode):**
+    - Do **NOT** break tasks into micro-quests. Send the full task in **one continuous `router_agent` call** so the external model works end-to-end just like in its native harness.
+    - Do **NOT** pass tiny `max_steps` (like 8–14) — omit `max_steps` (uses profile default, e.g. 50) or pass 40–60 for big tasks.
+    - REUSE the same `session_id` with `reset_session=false` across follow-ups in the same project/conversation, and keep `read_only`, `allow_commands`, `allow_browser` stable so KV prefix cache stays warm with zero premature compaction. Only pass `reset_session=true` when switching to an **unrelated** project/task.
+  - **When `auto_split_quests=true` (Low I/O Micro-Quest Mode):**
+    - Break non-trivial tasks into small, sequential, independently verifiable **micro-quests** (1–2 files or 1 focused step per `router_agent` call).
+    - Pass narrow file hints/line ranges, prefer targeted `edit_file` patches over rewriting full files, and keep `max_steps` small (8–14).
+    - **Preserve KV Prefix Cache within the same project/workspace:** REUSE the same `session_id` with `reset_session=false` across sequential micro-quests of the same task/project (and keep `read_only`, `allow_commands`, `allow_browser` stable) so upstream prompt cache stays warm. Only pass `reset_session=true` when switching to an **unrelated** project/task or when explicitly starting fresh.
   - `compact_io` is auto-enabled for providers configured with `compact_io=true`.
 - **Hard Locks (enforced by BOTH rules and `api-router_router` server):**
   - **Provider Lock (`allow_multi_provider` from `router_status`):** When `allow_multi_provider=false`, NEVER pass a different `provider` to `router_chat`, `router_reasoner`, or `router_agent` — even if `default_provider` timed out or failed; stop and report the error.

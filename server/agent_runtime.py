@@ -77,7 +77,7 @@ MAX_CMD_OUTPUT_CHARS = 100_000
 MAX_LIST_ENTRIES = 1_000
 MAX_BROWSER_ELEMENTS = 200
 MAX_IMAGE_BYTES = 2_000_000
-MAX_SESSION_MESSAGES = 120
+MAX_SESSION_MESSAGES = 400
 MAX_INPUT_CHARS_1M = 3_000_000
 MAX_OUTPUT_TOKENS_CEILING = 131_072
 OUTPUT_TIMEOUT_LADDER = (65_536, 32_768, 16_384, 8_192, 4_096, 2_048)
@@ -336,15 +336,15 @@ def get_model_io_profile(
 
     if is_deepseek_off and not compact_io:
         return {
-            "name": "dso-cost-safe",
-            "max_read_lines": 400,
-            "max_read_chars": 24_000,
-            "max_cmd_chars": 16_000,
-            "max_browser_chars": 12_000,
-            "max_web_chars": 20_000,
-            "max_input_chars": 480_000,
-            "max_output_tokens": 16_384,
-            "default_max_steps": 20,
+            "name": "dso-harness",
+            "max_read_lines": MAX_READ_LINES,
+            "max_read_chars": MAX_READ_CHARS,
+            "max_cmd_chars": MAX_CMD_OUTPUT_CHARS,
+            "max_browser_chars": 40_000,
+            "max_web_chars": 80_000,
+            "max_input_chars": MAX_INPUT_CHARS_1M,
+            "max_output_tokens": 65_536,
+            "default_max_steps": 50,
         }
 
     if compact_io:
@@ -2121,7 +2121,7 @@ def run_agent(
         is_deepseek_off=is_deepseek_off,
     )
     default_steps = int(io_profile["default_max_steps"])
-    max_steps = _clamp_int(args.get("max_steps"), default_steps, 1, 40)
+    max_steps = _clamp_int(args.get("max_steps"), default_steps, 1, 100)
     caller_max_out = args.get("max_output_tokens")
     max_output_tokens = int(io_profile["max_output_tokens"])
     if caller_max_out is not None:
