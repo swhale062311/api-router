@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "router": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/server/server.py",
+        "--data-dir=${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      },
+      "timeoutSeconds": 600
+    }
+  }
+}

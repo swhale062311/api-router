@@ -1,0 +1,24 @@
+# Dependencies & caches
+node_modules/
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Personal data & runtime artifacts (never commit)
+config.json
+plugin-data/
+plugin_data/
+sessions/
+chrome-profile/
+*.log
+.env
+.env.*
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db
+*.tmp
+.vscode/
+.idea/

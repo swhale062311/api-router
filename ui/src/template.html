@@ -1,0 +1,571 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>API Router</title>
+  <style>
+    :root {
+      --bg: var(--color-background-primary, #0f1117);
+      --card: var(--color-background-secondary, #171a24);
+      --input: var(--color-background-tertiary, #10131b);
+      --border: var(--color-border-primary, #2a3040);
+      --border-soft: var(--color-border-secondary, #232836);
+      --text: var(--color-text-primary, #e6edf3);
+      --muted: var(--color-text-secondary, #94a3b8);
+      --accent: var(--color-ring-primary, #3b82f6);
+      --accent-soft: var(--color-background-info, rgba(59, 130, 246, 0.14));
+      --accent-text: var(--color-text-info, #93c5fd);
+      --ok: var(--color-text-success, #22c55e);
+      --ok-bg: var(--color-background-success, rgba(34, 197, 94, 0.12));
+      --ok-bd: var(--color-border-success, rgba(34, 197, 94, 0.4));
+      --warn: var(--color-text-warning, #f59e0b);
+      --warn-bg: var(--color-background-warning, rgba(245, 158, 11, 0.12));
+      --warn-bd: var(--color-border-warning, rgba(245, 158, 11, 0.45));
+      --err: var(--color-text-danger, #ef4444);
+      --err-bg: var(--color-background-danger, rgba(239, 68, 68, 0.12));
+      --err-bd: var(--color-border-danger, rgba(239, 68, 68, 0.45));
+      --font: var(--font-sans, "Segoe UI", system-ui, -apple-system, sans-serif);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 13.5px;
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 760px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .sub {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid var(--border);
+      color: var(--accent-text);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+      flex-shrink: 0;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .card-title {
+      margin: 0 0 10px;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .mode-grid {
+      display: grid;
+      gap: 7px;
+    }
+    .mode-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      padding: 9px 11px;
+      border-radius: 9px;
+      border: 1px solid var(--border-soft);
+      background: var(--input);
+      cursor: pointer;
+    }
+    .mode-card:hover { border-color: var(--accent); }
+    .mode-card.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .mode-card input { margin-top: 3px; accent-color: var(--accent); }
+    .mode-name { font-weight: 600; font-size: 13px; }
+    .mode-desc { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+    .prov-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-bottom: 12px;
+    }
+    .prov-pill {
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--input);
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .prov-pill:hover { color: var(--text); border-color: var(--accent); }
+    .prov-pill.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .field { margin-bottom: 10px; }
+    .field:last-child { margin-bottom: 0; }
+    .field-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+    }
+    label.lbl {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    label.lbl strong { color: var(--text); }
+    select, input[type="text"], input[type="password"] {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--input);
+      color: var(--text);
+      font-family: var(--font);
+      font-size: 13px;
+      outline: none;
+    }
+    select:focus, input[type="text"]:focus, input[type="password"]:focus {
+      border-color: var(--accent);
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 7px;
+    }
+    .chip {
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--input);
+      color: var(--text);
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .chip:hover { border-color: var(--accent); }
+    .chip.selected {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent-text);
+      font-weight: 600;
+    }
+    .extra-models-box {
+      margin-left: 16px;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--input);
+      border: 1px dashed var(--border);
+      display: grid;
+      gap: 8px;
+    }
+    .extra-models-box.disabled { opacity: 0.48; }
+    .tier-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 8px;
+    }
+    .tier-grid.disabled { opacity: 0.5; }
+    .chip.extra-on {
+      background: var(--ok-bg);
+      border-color: var(--ok-bd);
+      color: var(--ok);
+      font-weight: 600;
+    }
+    .warn-box {
+      display: none;
+      margin-top: 7px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--warn-bd);
+      background: var(--warn-bg);
+      color: var(--warn);
+      font-size: 11.5px;
+    }
+    .warn-box.show { display: block; }
+    .other-models {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-soft);
+      display: grid;
+      gap: 8px;
+    }
+    .toggles { display: grid; gap: 7px; }
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: var(--input);
+      border: 1px solid var(--border-soft);
+    }
+    .toggle-row.sub-row { margin-left: 16px; }
+    .toggle-row.disabled { opacity: 0.5; }
+    .toggle-row label { cursor: pointer; font-size: 12.5px; flex: 1; }
+    .toggle-row input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    button {
+      border: none;
+      border-radius: 8px;
+      padding: 8px 13px;
+      font-family: var(--font);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      flex: 1 1 170px;
+    }
+    .btn-sec {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-danger {
+      background: var(--err-bg);
+      color: var(--err);
+      border: 1px solid var(--err-bd);
+    }
+    .btn-xs {
+      padding: 4px 9px;
+      font-size: 11.5px;
+      border-radius: 6px;
+      background: var(--input);
+      color: var(--accent-text);
+      border: 1px solid var(--border);
+    }
+    .status {
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--input);
+      color: var(--muted);
+      font-size: 12px;
+      margin-bottom: 12px;
+      word-break: break-word;
+    }
+    .status.ok { color: var(--ok); border-color: var(--ok-bd); background: var(--ok-bg); }
+    .status.warn { color: var(--warn); border-color: var(--warn-bd); background: var(--warn-bg); }
+    .status.err { color: var(--err); border-color: var(--err-bd); background: var(--err-bg); }
+    details.panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 11px 14px;
+      margin-bottom: 12px;
+    }
+    details.panel summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      list-style: none;
+    }
+    details.panel summary::-webkit-details-marker { display: none; }
+    .panel-body { margin-top: 12px; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 9px;
+    }
+    .inline-checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin: 8px 0 10px;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .inline-checks label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+    }
+    .inline-checks input { accent-color: var(--accent); }
+    .prov-list {
+      display: grid;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .prov-item {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-soft);
+      background: var(--input);
+      font-size: 12px;
+    }
+    .prov-meta { color: var(--muted); font-size: 11px; margin-top: 2px; }
+    .prov-btns { display: flex; gap: 6px; }
+    pre#logContent {
+      margin: 10px 0 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--input);
+      border: 1px solid var(--border-soft);
+      color: var(--text);
+      font-family: Consolas, "Cascadia Code", monospace;
+      font-size: 11.5px;
+      max-height: 240px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>API Router</h1>
+        <div class="sub">Plugin hợp nhất · Lưu riêng tại PLUGIN_DATA · Không cần chạy web phụ</div>
+      </div>
+      <div class="pill"><span class="dot"></span><span id="activeBadge">Đang tải...</span></div>
+    </header>
+
+    <section class="card">
+      <div class="card-title">1. Chế độ ưu tiên (Priority Mode)</div>
+      <div class="mode-grid" id="modeGrid">
+        <label class="mode-card" data-mode="external_only">
+          <input type="radio" name="priority_mode" value="external_only" />
+          <div>
+            <div class="mode-name">Hoàn toàn API ngoài (Cực đoan / External-Only)</div>
+            <div class="mode-desc">Model gốc chỉ làm cầu nối tối giản; 100% hỏi đáp, lập kế hoạch, code, debug, test, duyệt web đều đẩy thẳng sang API ngoài (không tự làm thay).</div>
+          </div>
+        </label>
+        <label class="mode-card" data-mode="external_first">
+          <input type="radio" name="priority_mode" value="external_first" />
+          <div>
+            <div class="mode-name">Ưu tiên API ngoài (External-First)</div>
+            <div class="mode-desc">Model gốc lập kế hoạch &amp; review; giao đa số việc code, debug, test, duyệt web cho API ngoài đã chọn.</div>
+          </div>
+        </label>
+        <label class="mode-card" data-mode="balanced">
+          <input type="radio" name="priority_mode" value="balanced" />
+          <div>
+            <div class="mode-name">Cân bằng (Balanced)</div>
+            <div class="mode-desc">Model gốc tự quyết định theo từng task: việc nhẹ/UI làm native, việc nặng giao API ngoài.</div>
+          </div>
+        </label>
+        <label class="mode-card" data-mode="native_first">
+          <input type="radio" name="priority_mode" value="native_first" />
+          <div>
+            <div class="mode-name">Ưu tiên Antigravity (Native-First)</div>
+            <div class="mode-desc">Mặc định chạy bằng Antigravity gốc; chỉ gọi API ngoài khi bạn gõ @...</div>
+          </div>
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">2. Chọn Provider &amp; Model mặc định</div>
+      <div class="prov-pills" id="provPills"></div>
+
+      <div class="field">
+        <div class="field-hdr">
+          <label class="lbl" for="activeModelSelect"><strong id="activeModelLabel">Model đang chọn</strong></label>
+          <button type="button" class="btn-xs" id="btnRefreshModels">↻ Tải DS model</button>
+        </div>
+        <select id="activeModelSelect"></select>
+        <div class="warn-box" id="staleWarn"></div>
+        <div class="chips" id="modelChips"></div>
+      </div>
+
+      <div class="other-models" id="otherModels"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">3. Tùy chọn Agent tự hành &amp; Khóa cứng</div>
+      <div class="toggles">
+        <div class="toggle-row">
+          <label for="optMultiProvider">
+            Cho phép dùng API nhiều bên (Multi-Provider)
+            <div class="sub">Tắt = Khóa cứng chỉ gọi đúng Provider mặc định (chặn tự nhảy sang provider khác khi lỗi hoặc timeout).</div>
+          </label>
+          <input type="checkbox" id="optMultiProvider" />
+        </div>
+        <div class="toggle-row">
+          <label for="optSingleModel">
+            Chỉ dùng đúng 1 model đang chọn (Single-Model Lock)
+            <div class="sub">Bật = Khóa cứng 1 model cho cả chat/reasoner/agent (chặn tự chuyển sang model khác).</div>
+          </label>
+          <input type="checkbox" id="optSingleModel" />
+        </div>
+        <div class="toggle-row">
+          <label for="optSession">Giữ bộ nhớ phiên (session_id)</label>
+          <input type="checkbox" id="optSession" />
+        </div>
+        <div class="toggle-row">
+          <label for="optBrowser">Cho phép điều khiển Google Chrome (Playwright)</label>
+          <input type="checkbox" id="optBrowser" />
+        </div>
+        <div class="toggle-row sub-row" id="headlessRow">
+          <label for="optHeadless">Chạy Chrome ẩn (headless)</label>
+          <input type="checkbox" id="optHeadless" />
+        </div>
+        <div class="toggle-row">
+          <label for="optAutoSplit">Tự chia nhỏ quest &amp; nén I/O theo provider (compact_io)</label>
+          <input type="checkbox" id="optAutoSplit" />
+        </div>
+        <div class="toggle-row sub-row" id="smartRoutingRow">
+          <label for="optSmartRouting">
+            Tự phân bổ tầng model theo độ khó từng bước
+            <div class="sub">Chọn cụ thể từng model cho các tầng Nhanh / Chuẩn / Khó (và chip model chạy thêm) ngay bên dưới.</div>
+          </label>
+          <input type="checkbox" id="optSmartRouting" />
+        </div>
+        <div class="extra-models-box" id="extraModelsBox">
+          <div class="tier-grid" id="tierGrid">
+            <div class="field" style="margin-bottom:0;">
+              <label class="lbl" for="tierFast">Tầng Nhanh (explore / test / sửa nhỏ)</label>
+              <select id="tierFast"></select>
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label class="lbl" for="tierStandard">Tầng Chuẩn (code / refactor)</label>
+              <select id="tierStandard"></select>
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label class="lbl" for="tierDeep">Tầng Khó (debug sâu / kiến trúc)</label>
+              <select id="tierDeep"></select>
+            </div>
+          </div>
+          <div>
+            <div class="lbl" style="margin-bottom:4px;">Model chạy thêm được phép (bấm chip để bật/tắt linh hoạt)</div>
+            <div class="chips" id="extraModelChips" style="margin-top:0;"></div>
+            <div class="sub">Khi tắt Single-Model Lock và bật phân tầng (hoặc chọn ít nhất 1 chip), server chỉ cho chạy đúng model chính + các model đã chọn ở trên.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="actions">
+      <button type="button" class="btn-primary" id="btnApply">Áp dụng ngay</button>
+      <button type="button" class="btn-sec" id="btnTest">Test kết nối</button>
+    </div>
+
+    <div class="status" id="statusBar">Đang kết nối với API Router MCP Server...</div>
+
+    <details class="panel" id="provManager">
+      <summary>
+        <span>4. Quản lý Provider &amp; API Key (thêm / sửa / xóa)</span>
+        <span class="sub">Mở rộng</span>
+      </summary>
+      <div class="panel-body">
+        <div class="prov-list" id="provList"></div>
+        <div class="grid-2">
+          <div class="field">
+            <label class="lbl" for="pfId">Provider ID (chữ thường, số, -, _)</label>
+            <input type="text" id="pfId" placeholder="vd: openrouter" />
+          </div>
+          <div class="field">
+            <label class="lbl" for="pfLabel">Tên hiển thị</label>
+            <input type="text" id="pfLabel" placeholder="vd: OpenRouter" />
+          </div>
+          <div class="field">
+            <label class="lbl" for="pfUrl">Base URL (chuẩn OpenAI)</label>
+            <input type="text" id="pfUrl" placeholder="https://api.example.com/v1" />
+          </div>
+          <div class="field">
+            <label class="lbl" for="pfKey">API Key (để trống = giữ key cũ)</label>
+            <input type="password" id="pfKey" placeholder="sk-..." autocomplete="off" />
+          </div>
+          <div class="field">
+            <label class="lbl" for="pfModel">Model mặc định</label>
+            <input type="text" id="pfModel" placeholder="vd: gpt-4o / deepseek-chat / claude-sonnet-4" />
+          </div>
+          <div class="field">
+            <label class="lbl" for="pfReasoner">Model suy luận (reasoner)</label>
+            <input type="text" id="pfReasoner" placeholder="vd: o3-mini / deepseek-reasoner" />
+          </div>
+          <div class="field">
+            <label class="lbl" for="pfAuth">Kiểu Auth header</label>
+            <select id="pfAuth">
+              <option value="both">Bearer + x-api-key</option>
+              <option value="bearer">Chỉ Bearer</option>
+            </select>
+          </div>
+        </div>
+        <div class="inline-checks">
+          <label><input type="checkbox" id="pfIpv4" checked /> Ép IPv4</label>
+          <label><input type="checkbox" id="pfCompact" /> Nén I/O (compact_io)</label>
+          <label><input type="checkbox" id="pfShowAll" checked /> Hiện tất cả model</label>
+        </div>
+        <div class="actions" style="margin-bottom:0;">
+          <button type="button" class="btn-primary" id="btnSaveProvider">Lưu Provider</button>
+          <button type="button" class="btn-sec" id="btnNewProvider">Tạo mới</button>
+        </div>
+      </div>
+    </details>
+
+    <details class="panel" id="logDetails">
+      <summary>
+        <span>Log Agent gần nhất (agent_last_run.log)</span>
+        <button type="button" class="btn-xs" id="btnRefreshLog">Tải lại log</button>
+      </summary>
+      <pre id="logContent">Mở mục này để xem log gần nhất...</pre>
+    </details>
+  </div>
+
+  <script>/*__INLINE_APP_JS__*/</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "name": "api-router",
+  "displayName": "API Router",
+  "version": "3.0.0",
+  "description": "Unified multi-provider OpenAI-compatible API router plugin for Antigravity with autonomous agent runtime, automatic timeout output-splitting, and native MCP App control panel.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the API Router control panel to configure providers and models",
+    "Check the current API routing status (router_status)",
+    "Use the configured external API to run a coding and test task"
+  ]
+}
